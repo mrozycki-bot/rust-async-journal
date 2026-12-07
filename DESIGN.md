@@ -26,12 +26,12 @@ Status: design agreed, not implemented yet. Section 6 records libsystemd behavio
 | D7 | Unit filter | Exact `_SYSTEMD_UNIT=<unit>` match. Not `journalctl -u` semantics (systemd's own messages about the unit, user units and globs are not included). |
 | D8 | Priority filter | "At most N" is expanded into `PRIORITY=0` OR … OR `PRIORITY=N`, as `journalctl -p` does. |
 | D9 | Stream shape | Projection stream: the user passes a closure that gets a borrowed entry and returns an owned value of the user's type. |
-| D10 | Follow end | `follow()` never ends on its own, on any source. `entries()` ends at the current end of the data. |
+| D10 | Follow end | `follow()` never ends on its own, on any source, except after a repeated error (D12). `entries()` ends at the current end of the data, or after a repeated error. |
 | D11 | Caught-up signal | Not provided. |
-| D12 | Errors | Every error libsystemd reports is returned as an `Err` item, and the stream then continues with the next entry. The user decides whether to stop. See 6.4 for what libsystemd does and does not report. |
+| D12 | Errors | Every error libsystemd reports is returned as an `Err` item. The stream continues only if the read position moved: if a read error (from `sd_journal_next`, `sd_journal_process`, the tail step, or creating the watch) happens again at the same position, with no entry in between, the stream yields it and ends. The position is the cursor of the current entry, or "no current entry"; it is only computed after an error. Errors from the user's closure, including failed field reads, never end the stream. Otherwise the user decides whether to stop. See 4.6, and 6.4 for what libsystemd does and does not report. |
 | D13 | Namespaces | Supported through `sd_journal_open_namespace` (v245). |
 | D14 | FFI bindings | Custom hand-written `extern "C"` bindings for only the functions used. No third-party bindings crate. All `unsafe` code in the library is confined to the bindings module `src/sys/` (libsystemd, plus libc `free` and `clock_gettime`, plus `BorrowedFd::borrow_raw` and tokio's `AsyncFd::register_with_interest` for watching a duplicate of libsystemd's fd), which exposes only safe items; the rest of the crate has `deny(unsafe_code)`. See CONTRIBUTING.md. |
-| D15 | Data threshold | Not exposed. libsystemd's default (64 KiB for compressed fields) applies. |
+| D15 | Data threshold | **Open.** With libsystemd's default threshold (64 KiB), compressed field values longer than that come back cut short, which breaks requirement 6; journald compresses large fields by default. Decision pending, informed by PLAN.md check V19. |
 | D16 | Permissions | Not handled in code. Getting access to the journal (root, or membership in `systemd-journal`/`adm`) is the responsibility of the application and its developer or user. Documented prominently (see 4.7). |
 | D17 | Cooperative scheduling | Streams take part in Tokio's per-task budget through `tokio::task::coop::poll_proceed`, so long backlogs don't starve other tasks (see 4.5). |
 | D18 | Field names | A `FieldName` type that cannot be changed once built. Names written in code are checked at compile time by the `field_name!` macro (or are predefined constants), at no run-time cost. Names read from an entry are taken as valid and not checked. Names known only at run time go through `FieldName::new`, which checks them; this is the fallback, not the intended use. See "Field names" in section 3. |
@@ -176,17 +176,17 @@ impl FieldRef<'_> {
 
 ### Field names
 
-A valid name is 1 to 64 bytes of `A`–`Z`, `0`–`9` and `_`, and does not start with a digit. This is libsystemd's own rule; the exact limits on 245 and 255 are still to be confirmed (PLAN.md, check V2), and if they differ the library enforces the stricter one.
+A valid name is 1 to 64 bytes of `A`–`Z`, `0`–`9` and `_`, does not start with a digit, and does not start with `__`. This is the rule journald applies when it writes fields. libsystemd's reader is slightly looser: on 245 and 255 it rejects lowercase names and names starting with `__` (both `sd_journal_add_match` and `sd_journal_get_data`), but accepts a leading digit. So the library's rule is stricter, never looser. The length limit is still to be confirmed (PLAN.md, check V2).
 
 There are three ways to get a `FieldName`:
 
 | Source | Checked | Cost |
 |--------|---------|------|
 | `field_name!("…")` and the constants on `FieldName` | At compile time. An invalid name, an empty string or a byte string is a compile error; so is anything that is not a string literal (a `const` or a variable), because the macro needs the literal for `concat!`. | None at run time. |
-| The names `for_each_field` passes to its callback | Not checked: a name read from an entry is taken as valid. It is split off at the first `=`, so it can never contain `=`. If damaged data produces an odd name and it is passed back to libsystemd, the result is an `Err`, never a panic or a wrong match. | None. |
+| The names `for_each_field` passes to its callback | Not checked: a name read from an entry is taken as valid. It is split off at the first `=`, so it can never contain `=`. If damaged data produces an odd name and it is passed back to libsystemd, the result is an `Err`, never a panic or a wrong match (a name containing a NUL byte is rejected before libsystemd sees it; see below). | None. |
 | `FieldName::new(&str)` | At run time; the `Err` says which rule was broken. | One pass over at most 64 bytes. |
 
-libsystemd needs the name as a C string, ending in a zero byte. The macro hands `concat!($s, "\0")` to the support function, so names from the macro and the constants carry that zero byte from compile time and are passed to libsystemd as they are. Names from an entry or from `new()` have no zero byte: `EntryRef::field` copies them into a 65-byte buffer on the stack first (no heap allocation). A name longer than 64 bytes, which can only come from damaged data, gives `Err` without calling libsystemd. `Filter::field` copies the name into its own `FIELD=value` buffer in every case, because `sd_journal_add_match` needs the name and value in one buffer.
+libsystemd needs the name as a C string, ending in a zero byte. The macro hands `concat!($s, "\0")` to the support function, so names from the macro and the constants carry that zero byte from compile time and are passed to libsystemd as they are. Names from an entry or from `new()` have no zero byte: `EntryRef::field` copies them into a 65-byte buffer on the stack first (no heap allocation). A name longer than 64 bytes, or one containing a NUL byte, can only come from damaged data; it gives `Err` without calling libsystemd. The NUL check matters: without it, the C string would end at the NUL, and libsystemd would look up a shorter, different name. `Filter::field` copies the name into its own `FIELD=value` buffer in every case, because `sd_journal_add_match` needs the name and value in one buffer.
 
 Because names from an entry are not checked, `sd_journal_add_match` can still reject one (only with damaged or unusual data) after `add_filter` has already added earlier matches. `add_filter` then returns `Err`; the `Journal`'s filters are unspecified from that point and it should be dropped. The same applies if `add_match` fails with `-ENOMEM`.
 
@@ -267,8 +267,8 @@ async fn main() -> async_journal::Result<()> {
 - A handle must not be used in a child process after `fork()`; libsystemd returns `-ECHILD`. This surfaces as an `Err`.
 
 ### 4.3 Following (`follow()`)
-1. `sd_journal_get_fd()` is called once inside the constructor, right after opening, so no file-change events are missed between opening and the first wait.
-2. The fd is registered with `tokio::io::unix::AsyncFd` lazily on the first poll of a `Follow` stream (constructors are synchronous and may run outside a Tokio runtime). What is registered is a duplicate of libsystemd's fd (`try_clone_to_owned`), owned by the `AsyncFd`. Registration uses `AsyncFd::register_with_interest`, an `unsafe fn` whose caller promises the fd stays open while the `AsyncFd` exists; owning the duplicate keeps that promise by construction. Both fds refer to the same inotify instance, so `sd_journal_process` drains the same queue the watch reports on. This happens in `src/sys/`, and costs one extra fd per `Follow` stream.
+1. `sd_journal_get_fd()` is called once inside the constructor, right after opening, so no file-change events are missed between opening and the first wait (to be confirmed by PLAN.md check V16). If it fails (for example when the inotify instance limit is reached), the constructor closes the handle and returns the error.
+2. The fd is registered with `tokio::io::unix::AsyncFd` lazily, the first time a `Follow` stream has to wait because no entry is available (constructors are synchronous and may run outside a Tokio runtime). What is registered is a duplicate of libsystemd's fd (`try_clone_to_owned`), owned by the `AsyncFd`. Registration uses `AsyncFd::register_with_interest`, an `unsafe fn` whose caller promises the fd stays open while the `AsyncFd` exists; owning the duplicate keeps that promise by construction. Both fds refer to the same inotify instance, so `sd_journal_process` drains the same queue the watch reports on. This happens in `src/sys/`, and costs one extra fd per `Follow` stream.
 3. Loop: `sd_journal_next()`. On `> 0`, run the closure and yield its result. On `0` (end of data), wait for the fd to become ready (event mask from `sd_journal_get_events()`) or for the deadline from `sd_journal_get_timeout()` to pass, then call `sd_journal_process()` and go back to `sd_journal_next()`. `SD_JOURNAL_INVALIDATE` (files added or removed, e.g. rotation) needs no special handling beyond continuing the loop.
 4. On a directory journal, `follow()` waits on the directory watch when the data runs out. It ends only when the stream is dropped (or wrapped in `tokio::time::timeout`).
 
@@ -283,7 +283,7 @@ Tokio's own I/O types solve this with a per-task budget. The stream will take pa
 ### 4.6 Errors
 - Every negative return code from libsystemd becomes an `Error` carrying the errno and the name of the failed call.
 - Errors from the user's closure (including failed field reads) are passed through as the stream item.
-- After an error the stream continues with the next entry. The user stops by breaking out of the loop.
+- After an error the stream continues with the next entry, as long as the read position moved. A read error that happens again at the same position, with no entry in between, is yielded and then ends the stream (D12). This covers errors that cannot go away by retrying at the same place, such as `-ECHILD` after `fork()` or polling `follow()` without a Tokio runtime. Otherwise the user stops by breaking out of the loop.
 - libsystemd hides some corruption completely; this library cannot report what libsystemd does not. See 6.4.
 
 ### 4.7 Permissions (documentation)
@@ -325,6 +325,6 @@ Consequences:
 - The "return the error, then continue" behaviour (D12, 4.6) therefore applies to errors libsystemd actually returns: field reads, cursor/timestamp reads, and any errors from `sd_journal_next` or `sd_journal_process` in other situations.
 
 ## 7. Testing
-- Development host is macOS; the crate is Linux-only (`#[cfg(target_os = "linux")]`). Tests run in a Linux container and in Linux CI, on systemd 245 and a current version.
+- Development host is macOS; the crate is Linux-only (`#[cfg(target_os = "linux")]`). Tests run in Linux containers and in Linux CI, on systemd 245, 255 and the newest Ubuntu release (PLAN.md section 3).
 - Fixture journal files are generated with `systemd-journal-remote` from export-format input (see `verification/make-journal.sh`).
-- Rotation test: follow a live journal, force rotation with `journalctl --rotate`, check no entries are lost.
+- Rotation test: follow a live journal, force rotation by sending SIGUSR2 to journald (`journalctl --rotate` needs systemd as PID 1, which the test containers don't run), check no entries are lost.
