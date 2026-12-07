@@ -19,7 +19,7 @@ Status: design agreed, not implemented yet. Section 6 records libsystemd behavio
 |---|-------|----------|
 | D1 | Backend | FFI binding to libsystemd (`sd-journal`). No pure-Rust parser. |
 | D2 | Minimum systemd | **v245** (needed for journal namespaces). Rules out RHEL 8 (239) and Debian 10 (241); Ubuntu 20.04 (245), Debian 11 (247), RHEL 9 (252) are supported. |
-| D3 | Runtime | Tokio only, **>= 1.47** (for `tokio::task::coop::poll_proceed`, see D17). |
+| D3 | Runtime | Tokio only, **>= 1.53.3**, features `rt`, `net` and `time`. Needs `tokio::task::coop::poll_proceed` (public since 1.47, see D17) and `AsyncFd::register_with_interest` (1.53.3; the older `AsyncFd` constructors are deprecated as unsound). |
 | D4 | Backup format | Native journal files only (`*.journal`, `*.journal~`). Export format and externally compressed archives are out of scope. |
 | D5 | Live vs. backup | Two separate use cases sharing all code. The only difference is the constructor (`open_system` vs. `open_directory`). No merging of sources into one stream. |
 | D6 | Filters | Exact `FIELD=value` matches only. No exclusion, regex, prefix or range matching. |
@@ -30,10 +30,12 @@ Status: design agreed, not implemented yet. Section 6 records libsystemd behavio
 | D11 | Caught-up signal | Not provided. |
 | D12 | Errors | Every error libsystemd reports is returned as an `Err` item, and the stream then continues with the next entry. The user decides whether to stop. See 6.4 for what libsystemd does and does not report. |
 | D13 | Namespaces | Supported through `sd_journal_open_namespace` (v245). |
-| D14 | FFI bindings | Custom hand-written `extern "C"` bindings for only the functions used. No third-party bindings crate. |
+| D14 | FFI bindings | Custom hand-written `extern "C"` bindings for only the functions used. No third-party bindings crate. All `unsafe` code in the library is confined to the bindings module `src/sys/` (libsystemd, plus libc `free` and `clock_gettime`, plus `BorrowedFd::borrow_raw` and tokio's `AsyncFd::register_with_interest` for watching a duplicate of libsystemd's fd), which exposes only safe items; the rest of the crate has `deny(unsafe_code)`. See CONTRIBUTING.md. |
 | D15 | Data threshold | Not exposed. libsystemd's default (64 KiB for compressed fields) applies. |
 | D16 | Permissions | Not handled in code. Getting access to the journal (root, or membership in `systemd-journal`/`adm`) is the responsibility of the application and its developer or user. Documented prominently (see 4.7). |
 | D17 | Cooperative scheduling | Streams take part in Tokio's per-task budget through `tokio::task::coop::poll_proceed`, so long backlogs don't starve other tasks (see 4.5). |
+| D18 | Field names | A `FieldName` type that cannot be changed once built. Names written in code are checked at compile time by the `field_name!` macro (or are predefined constants), at no run-time cost. Names read from an entry are taken as valid and not checked. Names known only at run time go through `FieldName::new`, which checks them; this is the fallback, not the intended use. See "Field names" in section 3. |
+| D19 | Minimum Rust | **1.74**, because the lint configuration lives in `Cargo.toml`'s `[lints]` table (see CONTRIBUTING.md). Verified with a prototype on Rust 1.74 and systemd 245 (PLAN.md section 0). |
 
 ## 3. Public API
 
@@ -87,7 +89,7 @@ impl Filter {
     /// PRIORITY=0 | … | PRIORITY=<p>
     pub fn priority_at_most(self, p: Priority) -> Self;
     /// Any exact match, FIELD=value. Value is raw bytes.
-    pub fn field(self, name: impl Into<String>, value: impl Into<Vec<u8>>) -> Self;
+    pub fn field(self, name: FieldName<'_>, value: impl Into<Vec<u8>>) -> Self;
 }
 
 #[repr(u8)]
@@ -113,6 +115,38 @@ impl BootId {
     pub fn current() -> Result<Self>;
 }
 
+/// A journal field name. Cannot be changed once built.
+/// Eq, Hash and Debug look only at the name bytes.
+#[derive(Clone, Copy)]
+pub struct FieldName<'a> { /* name bytes, and whether a zero byte follows them */ }
+
+impl FieldName<'_> {
+    pub const MESSAGE: FieldName<'static>;           // MESSAGE
+    pub const PRIORITY: FieldName<'static>;          // PRIORITY
+    pub const SYSLOG_IDENTIFIER: FieldName<'static>; // SYSLOG_IDENTIFIER
+    pub const SYSTEMD_UNIT: FieldName<'static>;      // _SYSTEMD_UNIT
+
+    /// The name, without the zero byte. ASCII for names from the macro, the constants
+    /// and new(); for names from an entry, whatever bytes the entry holds.
+    pub fn as_bytes(&self) -> &[u8];
+}
+
+impl<'a> FieldName<'a> {
+    /// Checks the name at run time. Only for names not known until run time;
+    /// use field_name! for names written in code.
+    pub fn new(name: &'a str) -> Result<Self>;
+}
+
+/// field_name!("NAME") is a FieldName<'static> checked at compile time.
+/// Accepts only a string literal; an invalid name is a compile error.
+#[macro_export]
+macro_rules! field_name {
+    ($s:literal) => {{
+        const N: $crate::FieldName<'static> = $crate::__private::new_static(concat!($s, "\0"));
+        N
+    }};
+}
+
 pub struct EntryRef<'j> { /* borrows the Journal */ }
 
 impl EntryRef<'_> {
@@ -121,9 +155,10 @@ impl EntryRef<'_> {
     /// libsystemd allocates this string itself.
     pub fn cursor(&self) -> Result<String>;
     /// First value of the field. Takes &mut self: only one field borrow can exist at a time.
-    pub fn field(&mut self, name: &str) -> Result<Option<FieldRef<'_>>>;
-    /// Every field, including repeated ones: (name, value).
-    pub fn for_each_field(&mut self, f: impl FnMut(&[u8], &[u8])) -> Result<()>;
+    pub fn field(&mut self, name: FieldName<'_>) -> Result<Option<FieldRef<'_>>>;
+    /// Every field, including repeated ones: (name, value). The names are not checked
+    /// and are valid only inside the callback.
+    pub fn for_each_field(&mut self, f: impl FnMut(FieldName<'_>, &[u8])) -> Result<()>;
 }
 
 pub struct FieldRef<'e> { /* &'e [u8] */ }
@@ -139,15 +174,47 @@ impl FieldRef<'_> {
 
 `add_filter` and `seek` can be called in either order (verified, 6.2).
 
+### Field names
+
+A valid name is 1 to 64 bytes of `A`–`Z`, `0`–`9` and `_`, and does not start with a digit. This is libsystemd's own rule; the exact limits on 245 and 255 are still to be confirmed (PLAN.md, check V2), and if they differ the library enforces the stricter one.
+
+There are three ways to get a `FieldName`:
+
+| Source | Checked | Cost |
+|--------|---------|------|
+| `field_name!("…")` and the constants on `FieldName` | At compile time. An invalid name, an empty string or a byte string is a compile error; so is anything that is not a string literal (a `const` or a variable), because the macro needs the literal for `concat!`. | None at run time. |
+| The names `for_each_field` passes to its callback | Not checked: a name read from an entry is taken as valid. It is split off at the first `=`, so it can never contain `=`. If damaged data produces an odd name and it is passed back to libsystemd, the result is an `Err`, never a panic or a wrong match. | None. |
+| `FieldName::new(&str)` | At run time; the `Err` says which rule was broken. | One pass over at most 64 bytes. |
+
+libsystemd needs the name as a C string, ending in a zero byte. The macro hands `concat!($s, "\0")` to the support function, so names from the macro and the constants carry that zero byte from compile time and are passed to libsystemd as they are. Names from an entry or from `new()` have no zero byte: `EntryRef::field` copies them into a 65-byte buffer on the stack first (no heap allocation). A name longer than 64 bytes, which can only come from damaged data, gives `Err` without calling libsystemd. `Filter::field` copies the name into its own `FIELD=value` buffer in every case, because `sd_journal_add_match` needs the name and value in one buffer.
+
+Because names from an entry are not checked, `sd_journal_add_match` can still reject one (only with damaged or unusual data) after `add_filter` has already added earlier matches. `add_filter` then returns `Err`; the `Journal`'s filters are unspecified from that point and it should be dropped. The same applies if `add_match` fails with `-ENOMEM`.
+
+A name from `for_each_field` points into libsystemd's buffer and is valid only inside the callback. To use it later, copy its bytes and build a `FieldName` with `new()`, which checks it again.
+
+The macro expands in the user's crate, so the function it calls must be public. It lives in a hidden module, the pattern serde and other crates use for macro support, so `FieldName`'s docs stay clean:
+
+```rust
+#[doc(hidden)]
+pub mod __private {
+    // Not public API and not covered by semver; used only by field_name!.
+    #[allow(clippy::panic)] // see below
+    pub const fn new_static(s: &'static str) -> FieldName<'static> { /* check, or panic */ }
+}
+```
+
+The `panic!` in `new_static` is the only exception to the library's no-panic rule, so it needs the explicit `#[allow(clippy::panic)]` and a comment saying why. It fires as a compile error inside the macro's `const` item. At run time it can only fire if someone calls the hidden function directly with a bad name, never because of journal data. A prototype (built with rustc 1.100) confirmed that an invalid name, a byte string and a non-literal are all rejected at compile time. The macro uses a `const` item rather than an inline `const { }` block, which would need Rust 1.79. The whole pattern, including the compile error for an invalid name, was also verified on Rust 1.70, and on 1.74, the crate's minimum (PLAN.md section 0).
+
 ### Example
 
 ```rust
-use async_journal::{Journal, Filter, Namespace, Priority, SeekTo};
+use async_journal::{field_name, FieldName, Filter, Journal, Namespace, Priority, SeekTo};
 use futures::StreamExt;
 
 struct Line {
     realtime_usec: u64,
     priority: Option<u8>,
+    pid: Option<u32>,
     message: String,
 }
 
@@ -167,18 +234,21 @@ async fn main() -> async_journal::Result<()> {
     let mut lines = journal.follow(|entry| {
         let realtime_usec = entry.realtime_usec()?;
         let priority = entry
-            .field("PRIORITY")?
+            .field(FieldName::PRIORITY)?
+            .and_then(|f| std::str::from_utf8(f.value()).ok()?.parse().ok());
+        let pid = entry
+            .field(field_name!("_PID"))? // checked at compile time
             .and_then(|f| std::str::from_utf8(f.value()).ok()?.parse().ok());
         let message = entry
-            .field("MESSAGE")?
+            .field(FieldName::MESSAGE)?
             .map(|f| String::from_utf8_lossy(f.value()).into_owned()) // explicit copy
             .unwrap_or_default();
-        Ok(Line { realtime_usec, priority, message })
+        Ok(Line { realtime_usec, priority, pid, message })
     });
 
     while let Some(line) = lines.next().await {
         let line = line?;
-        println!("{} [{:?}] {}", line.realtime_usec, line.priority, line.message);
+        println!("{} [{:?}] {:?} {}", line.realtime_usec, line.priority, line.pid, line.message);
     }
     Ok(())
 }
@@ -187,7 +257,7 @@ async fn main() -> async_journal::Result<()> {
 ## 4. Behaviour
 
 ### 4.1 Copying
-- The library makes no copies of journal data. All copies happen in the user's closure.
+- The library makes no copies of journal data. All copies happen in the user's closure. The one exception is small: a field name taken from an entry (or built with `FieldName::new`) is copied, at most 64 bytes on the stack, when it is passed to `field()`, because libsystemd needs a zero-terminated name (see "Field names" in section 3).
 - Unavoidable copies made by libsystemd itself: compressed fields (XZ/LZ4/ZSTD) are decompressed into libsystemd's internal buffer, and `cursor()` strings are allocated by libsystemd.
 - Data returned by `sd_journal_get_data` is valid only until the next `get_data`/`enumerate_data` call or until the read position moves. The API enforces this at compile time: `field()` takes `&mut self` and the borrow cannot escape the closure.
 
@@ -198,7 +268,7 @@ async fn main() -> async_journal::Result<()> {
 
 ### 4.3 Following (`follow()`)
 1. `sd_journal_get_fd()` is called once inside the constructor, right after opening, so no file-change events are missed between opening and the first wait.
-2. The fd is registered with `tokio::io::unix::AsyncFd` lazily on the first poll of a `Follow` stream (constructors are synchronous and may run outside a Tokio runtime).
+2. The fd is registered with `tokio::io::unix::AsyncFd` lazily on the first poll of a `Follow` stream (constructors are synchronous and may run outside a Tokio runtime). What is registered is a duplicate of libsystemd's fd (`try_clone_to_owned`), owned by the `AsyncFd`. Registration uses `AsyncFd::register_with_interest`, an `unsafe fn` whose caller promises the fd stays open while the `AsyncFd` exists; owning the duplicate keeps that promise by construction. Both fds refer to the same inotify instance, so `sd_journal_process` drains the same queue the watch reports on. This happens in `src/sys/`, and costs one extra fd per `Follow` stream.
 3. Loop: `sd_journal_next()`. On `> 0`, run the closure and yield its result. On `0` (end of data), wait for the fd to become ready (event mask from `sd_journal_get_events()`) or for the deadline from `sd_journal_get_timeout()` to pass, then call `sd_journal_process()` and go back to `sd_journal_next()`. `SD_JOURNAL_INVALIDATE` (files added or removed, e.g. rotation) needs no special handling beyond continuing the loop.
 4. On a directory journal, `follow()` waits on the directory watch when the data runs out. It ends only when the stream is dropped (or wrapped in `tokio::time::timeout`).
 
@@ -208,7 +278,7 @@ async fn main() -> async_journal::Result<()> {
 ### 4.5 Cooperative scheduling
 `.await` only hands control back to the executor when the awaited future returns `Pending`. While entries are available, `poll_next` returns `Ready` every time, so a loop like `while let Some(x) = stream.next().await` over a large backlog never yields: other tasks on the same worker thread wait until the backlog is drained.
 
-Tokio's own I/O types solve this with a per-task budget. The stream will take part in it: each `poll_next` calls `tokio::task::coop::poll_proceed(cx)` and marks progress when it yields an entry. When the task's budget is used up, the stream returns `Pending` and is woken immediately, exactly like Tokio's sockets and channels. No tuning is needed. If `poll_proceed` itself returns `Pending`, nothing has been read, so this stays cancel-safe (4.4). It requires **tokio >= 1.47** (where `poll_proceed` became public), feature `rt`.
+Tokio's own I/O types solve this with a per-task budget. The stream will take part in it: each `poll_next` calls `tokio::task::coop::poll_proceed(cx)` and marks progress when it yields an entry. When the task's budget is used up, the stream returns `Pending` and is woken immediately, exactly like Tokio's sockets and channels. No tuning is needed. If `poll_proceed` itself returns `Pending`, nothing has been read, so this stays cancel-safe (4.4). `poll_proceed` became public in tokio 1.47 (feature `rt`); the crate needs tokio 1.53.3 anyway (D3).
 
 ### 4.6 Errors
 - Every negative return code from libsystemd becomes an `Error` carrying the errno and the name of the failed call.
