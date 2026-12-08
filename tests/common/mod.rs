@@ -4,7 +4,8 @@
 //! wrapper. Phase 2 adds what the read-path tests share: reading a whole stream, the
 //! two-boot fixture, compressed fixtures and one damaged-data helper (the start of
 //! `Corrupt`). Phase 3 adds `LiveWriter` (entries sent to a running journald) and the helpers
-//! that move a new file into a followed folder. `rotate()` comes with the tests that need it.
+//! that move a new file into a followed folder. Part B adds `rotate()` and the helpers for the
+//! namespace folders.
 //!
 //! Every test file that uses these includes them with `#[macro_use] mod common;`.
 
@@ -53,6 +54,14 @@ macro_rules! child_only {
     };
 }
 
+/// The user a child process runs as: `name`, with the groups in `groups` and no others
+/// (`setpriv --groups=...`, or `--clear-groups` when the list is empty).
+#[derive(Debug, Clone, Copy)]
+pub struct User<'a> {
+    pub name: &'a str,
+    pub groups: &'a [&'a str],
+}
+
 /// Runs the test `test_name` of the current test binary again, in a child process, and
 /// returns what it did. The child gets `ASYNC_JOURNAL_CHILD=1` and `env`; with
 /// `as_user`, it runs as that user through `setpriv`, without extra groups.
@@ -60,20 +69,39 @@ macro_rules! child_only {
 /// The test must start with `child_only!()`. Its output is captured, so a test can print
 /// a report for the parent to check.
 pub fn run_child(test_name: &str, env: &[(&str, &str)], as_user: Option<&str>) -> Output {
+    let user = as_user.map(|name| User { name, groups: &[] });
+    child_command(test_name, env, user, &[])
+        .output()
+        .expect("start the child process")
+}
+
+/// The command that [`run_child`] runs: `wrapper` (a program and its arguments, for example
+/// `strace` and its options) in front, if it is not empty, then `setpriv` if `user` is
+/// given, then this test binary with the arguments that select `test_name`. The caller
+/// starts it, and may change its streams.
+pub fn child_command(
+    test_name: &str,
+    env: &[(&str, &str)],
+    user: Option<User<'_>>,
+    wrapper: &[&str],
+) -> Command {
     let exe = std::env::current_exe().expect("the path of the test binary");
-    let mut command = match as_user {
-        Some(user) => {
-            let mut command = Command::new("setpriv");
-            command
-                .arg(format!("--reuid={user}"))
-                .arg(format!("--regid={user}"))
-                .arg("--clear-groups")
-                .arg(&exe);
-            command
+    let mut words: Vec<std::ffi::OsString> = wrapper.iter().map(Into::into).collect();
+    if let Some(user) = user {
+        words.push("setpriv".into());
+        words.push(format!("--reuid={}", user.name).into());
+        words.push(format!("--regid={}", user.name).into());
+        if user.groups.is_empty() {
+            words.push("--clear-groups".into());
+        } else {
+            words.push(format!("--groups={}", user.groups.join(",")).into());
         }
-        None => Command::new(&exe),
-    };
+    }
+    words.push(exe.into_os_string());
+    let mut words = words.into_iter();
+    let mut command = Command::new(words.next().expect("at least the test binary"));
     command
+        .args(words)
         .args([
             "--exact",
             test_name,
@@ -84,7 +112,7 @@ pub fn run_child(test_name: &str, env: &[(&str, &str)], as_user: Option<&str>) -
         .env("ASYNC_JOURNAL_CHILD", "1")
         .envs(env.iter().copied())
         .stdin(Stdio::null());
-    command.output().expect("start the child process")
+    command
 }
 
 /// Runs `future`, and fails the test if it takes longer than 10 s, so a hang fails instead
@@ -102,6 +130,71 @@ async fn with_timeout_of<F: Future>(limit: Duration, future: F) -> F::Output {
     match tokio::time::timeout(limit, future).await {
         Ok(output) => output,
         Err(_) => panic!("the test did not finish within {limit:?}"),
+    }
+}
+
+/// The machine ID of the test container (`/etc/machine-id`, written by `just _start-journald`).
+pub fn machine_id() -> String {
+    std::fs::read_to_string("/etc/machine-id")
+        .expect("read /etc/machine-id")
+        .trim()
+        .to_owned()
+}
+
+/// The folder where the journald instance of the namespace `namespace` keeps its files.
+pub fn namespace_dir(namespace: &str) -> std::path::PathBuf {
+    std::path::PathBuf::from(format!("/var/log/journal/{}.{namespace}", machine_id()))
+}
+
+/// The archived journal files (`system@<...>.journal`) of the namespace, by name.
+pub fn archived_files(namespace: &str) -> Vec<std::path::PathBuf> {
+    let Ok(entries) = std::fs::read_dir(namespace_dir(namespace)) else {
+        return Vec::new();
+    };
+    let mut files: Vec<_> = entries
+        .map(|entry| entry.expect("read the namespace folder").path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("system@") && name.ends_with(".journal"))
+        })
+        .collect();
+    files.sort();
+    files
+}
+
+/// Rotates the journal of the namespace `namespace` (one of the instances the harness
+/// started, `rot1` to `rot3` for the tests that rotate): sends SIGUSR2 to its journald, and
+/// waits until a new archived file appears. A file counts as new when its name was not there
+/// before: journald's own vacuuming (at most 100 archived files) may delete an old one at the
+/// same moment, so the number of files does not always grow. Each destructive test has a
+/// namespace of its own (PLAN.md 3.2), so no other rotation can satisfy the wait.
+///
+/// This blocks the calling thread; from async code, call it through `spawn_blocking`.
+pub fn rotate(namespace: &str) {
+    let before = archived_files(namespace);
+    let pid_file = format!("/run/async-journal-test/{namespace}.pid");
+    let pid = std::fs::read_to_string(&pid_file)
+        .unwrap_or_else(|error| panic!("read {pid_file} (is journald running?): {error}"));
+    let status = Command::new("kill")
+        .args(["-USR2", pid.trim()])
+        .status()
+        .expect("run kill");
+    assert!(status.success(), "kill -USR2 {} failed", pid.trim());
+    let start = std::time::Instant::now();
+    loop {
+        if archived_files(namespace)
+            .iter()
+            .any(|file| !before.contains(file))
+        {
+            return;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "no new archived file in {} within 10 s of the rotation signal",
+            namespace_dir(namespace).display()
+        );
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -348,6 +441,41 @@ where
             out.push(item.expect("reading an entry"));
         }
         out
+    })
+    .await
+}
+
+/// Like [`take`], with the longer limit (60 s) of the rotation tests.
+pub async fn take_long<S>(stream: &mut S, count: usize) -> Vec<String>
+where
+    S: futures::Stream<Item = async_journal::Result<String>> + Unpin,
+{
+    with_long_timeout(async {
+        let mut out = Vec::new();
+        while out.len() < count {
+            let item = stream
+                .next()
+                .await
+                .expect("the stream ended while more entries were expected");
+            out.push(item.expect("reading an entry"));
+        }
+        out
+    })
+    .await
+}
+
+/// Waits until a journal made by `open` returns at least `count` entries, which means journald
+/// has written them: entries sent to its socket are not on disk yet when the send returns.
+/// Returns the `MESSAGE` of every entry that journal returned. Fails the test after 10 s.
+pub async fn wait_until_written(open: impl Fn() -> Journal, count: usize) -> Vec<String> {
+    with_timeout(async {
+        loop {
+            let read = read_messages(open()).await;
+            if read.len() >= count {
+                return read;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     })
     .await
 }

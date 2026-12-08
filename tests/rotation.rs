@@ -1,0 +1,168 @@
+//! Reading while journald rotates its files (PLAN.md 5.10). Every test has a journald
+//! namespace of its own (`rot1`, `rot2`, `rot3`), because each one rotates or deletes files,
+//! and tests of one binary run at the same time.
+
+#[macro_use]
+mod common;
+
+use std::time::Duration;
+
+use async_journal::{Journal, Namespace};
+use common::{
+    archived_files, is_pending, message_of, rotate, take_long, wait_until_written,
+    with_long_timeout, LiveWriter,
+};
+use futures::StreamExt;
+
+fn journal_of(namespace: &str, writer: &LiveWriter) -> Journal {
+    let mut journal = Journal::open_system(Namespace::Named(namespace.to_owned())).unwrap();
+    journal.add_filter(writer.filter()).unwrap();
+    journal
+}
+
+fn numbered(tag: &str, range: std::ops::Range<u32>) -> Vec<String> {
+    range.map(|i| format!("{tag}-{i}")).collect()
+}
+
+/// Rotates without blocking the runtime's threads.
+async fn rotate_in_background(namespace: &'static str) {
+    tokio::task::spawn_blocking(move || rotate(namespace))
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs the test container; run just test"]
+async fn follow_reads_every_entry_in_order_through_twenty_rotations() {
+    const COUNT: u32 = 2_000;
+    let writer = LiveWriter::new(Some("rot1"));
+    let mut stream = journal_of("rot1", &writer).follow(message_of);
+    let reader = tokio::spawn(async move {
+        let read = take_long(&mut stream, COUNT as usize).await;
+        // Nothing more follows: no entry twice.
+        let more = is_pending(&mut stream, Duration::from_millis(300)).await;
+        (read, more)
+    });
+
+    let archived_before = archived_files("rot1");
+    for i in 0..COUNT {
+        writer.send_message(&format!("rot-{i}"));
+        if i % 100 == 99 {
+            rotate_in_background("rot1").await;
+        }
+    }
+    let (read, nothing_more) = reader.await.unwrap();
+    assert_eq!(read, numbered("rot", 0..COUNT));
+    assert!(nothing_more, "an entry arrived after the last one");
+
+    // The premise: every one of the 20 rotations made a new archived file (`rotate` waits
+    // for it), and the entries were read across all of them.
+    let created = archived_files("rot1")
+        .iter()
+        .filter(|file| !archived_before.contains(file))
+        .count();
+    assert_eq!(created, 20, "archived files created by the rotations");
+}
+
+#[tokio::test]
+#[ignore = "needs the test container; run just test"]
+async fn entries_from_the_head_come_from_the_archived_and_the_active_files() {
+    const BATCH: u32 = 50;
+    let writer = LiveWriter::new(Some("rot2"));
+    let open = || journal_of("rot2", &writer);
+    // Four batches, each one written completely (journald has put it in the active file)
+    // before the rotation that archives it, so the entries are spread over three archived
+    // files and the active one.
+    for batch in 0..4 {
+        for i in 0..BATCH {
+            writer.send_message(&format!("spread-{}", batch * BATCH + i));
+        }
+        wait_until_written(open, ((batch + 1) * BATCH) as usize).await;
+        if batch < 3 {
+            with_long_timeout(rotate_in_background("rot2")).await;
+        }
+    }
+    let all = wait_until_written(open, (4 * BATCH) as usize).await;
+    assert_eq!(all, numbered("spread", 0..4 * BATCH));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs the test container; run just test"]
+async fn deleting_archived_files_while_following_does_not_stop_the_stream() {
+    const BATCH: u32 = 20;
+    let writer = LiveWriter::new(Some("rot3"));
+    let mut stream = journal_of("rot3", &writer).follow(message_of);
+
+    // The entries of the archived files that are read before the files are deleted.
+    for i in 0..BATCH {
+        writer.send_message(&format!("before-{i}"));
+    }
+    assert_eq!(
+        take_long(&mut stream, BATCH as usize).await,
+        numbered("before", 0..BATCH)
+    );
+    rotate_in_background("rot3").await;
+    for i in 0..BATCH {
+        writer.send_message(&format!("archived-{i}"));
+    }
+    assert_eq!(
+        take_long(&mut stream, BATCH as usize).await,
+        numbered("archived", 0..BATCH)
+    );
+    delete_archived_files();
+    // Entries written afterwards still arrive, in order, once each.
+    for i in 0..BATCH {
+        writer.send_message(&format!("after-{i}"));
+    }
+    assert_eq!(
+        take_long(&mut stream, BATCH as usize).await,
+        numbered("after", 0..BATCH)
+    );
+
+    // Deleted before the stream has read what is in them: what was in the deleted files may
+    // be lost (libsystemd learns of the deletion when the stream next waits), but nothing
+    // else is: no error, no entry twice, nothing out of order, and everything written
+    // afterwards arrives.
+    for i in 0..BATCH {
+        writer.send_message(&format!("lost-{i}"));
+    }
+    rotate_in_background("rot3").await;
+    delete_archived_files();
+    for i in 0..BATCH {
+        writer.send_message(&format!("later-{i}"));
+    }
+    let mut read = Vec::new();
+    with_long_timeout(async {
+        while !read.contains(&format!("later-{}", BATCH - 1)) {
+            read.push(stream.next().await.expect("the stream ended").unwrap());
+        }
+    })
+    .await;
+    let expected: Vec<String> = numbered("lost", 0..BATCH)
+        .into_iter()
+        .chain(numbered("later", 0..BATCH))
+        .collect();
+    let mut remaining = expected.iter();
+    for message in &read {
+        assert!(
+            remaining.any(|expected| expected == message),
+            "{message} is twice or out of order in {read:?}"
+        );
+    }
+    assert!(
+        numbered("later", 0..BATCH)
+            .iter()
+            .all(|message| read.contains(message)),
+        "an entry written after the deletion is missing from {read:?}"
+    );
+    assert!(is_pending(&mut stream, Duration::from_millis(300)).await);
+}
+
+/// Deletes every archived file of the namespace `rot3`.
+fn delete_archived_files() {
+    let files = archived_files("rot3");
+    assert!(!files.is_empty(), "there is nothing to delete");
+    for file in files {
+        std::fs::remove_file(&file).unwrap_or_else(|error| panic!("{}: {error}", file.display()));
+    }
+}

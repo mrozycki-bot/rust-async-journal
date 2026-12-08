@@ -52,7 +52,13 @@ impl LiveWriter {
 
     /// A filter that matches exactly the entries of this writer.
     pub fn filter(&self) -> Filter {
-        Filter::new().field(field_name!("TEST_ID"), self.test_id.as_bytes())
+        Self::filter_for(&self.test_id)
+    }
+
+    /// A filter that matches the entries with this `TEST_ID`: for a test that learns the
+    /// ID of a writer in another process.
+    pub fn filter_for(test_id: &str) -> Filter {
+        Filter::new().field(field_name!("TEST_ID"), test_id.as_bytes())
     }
 
     /// Sends one entry with `MESSAGE=<message>`.
