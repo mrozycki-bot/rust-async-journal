@@ -41,7 +41,13 @@ fn a_regular_file_is_enotdir() {
     let file = dir.path().join("file");
     std::fs::write(&file, b"not a folder").unwrap();
     let error = Journal::open_directory(&file).unwrap_err();
-    assert_eq!(error.errno(), Some(libc::ENOTDIR));
+    assert_eq!(
+        error,
+        Error::Sys {
+            call: "sd_journal_open_directory",
+            errno: libc::ENOTDIR
+        }
+    );
 }
 
 #[tokio::test]
@@ -77,9 +83,12 @@ async fn a_garbage_journal_file_next_to_a_good_one_does_not_hide_its_entries() {
 fn a_path_with_a_nul_byte_is_invalid_argument() {
     let path = OsString::from_vec(b"/tmp/with\0nul".to_vec());
     let error = Journal::open_directory(path).unwrap_err();
-    assert!(
-        matches!(error, Error::InvalidArgument { what: "path", .. }),
-        "{error:?}"
+    assert_eq!(
+        error,
+        Error::InvalidArgument {
+            what: "path",
+            reason: "contains a NUL byte"
+        }
     );
     assert_eq!(error.errno(), None);
 }
@@ -103,7 +112,7 @@ fn child_opens_the_unreadable_folder() {
     let path = std::env::var("ASYNC_JOURNAL_TEST_FOLDER").unwrap();
     match Journal::open_directory(path) {
         Ok(_) => println!("OPEN=ok"),
-        Err(error) => println!("OPEN=err errno={:?} {error}", error.errno()),
+        Err(error) => println!("OPEN=err {error:?}"),
     }
 }
 
@@ -124,8 +133,12 @@ fn a_folder_the_caller_cannot_read_is_eacces() {
         "{stdout}{}",
         String::from_utf8_lossy(&output.stderr)
     );
+    let expected = Error::Sys {
+        call: "sd_journal_open_directory",
+        errno: libc::EACCES,
+    };
     assert!(
-        stdout.contains(&format!("OPEN=err errno=Some({})", libc::EACCES)),
+        stdout.contains(&format!("OPEN=err {expected:?}")),
         "{stdout}"
     );
 }
@@ -166,7 +179,13 @@ fn names_that_can_never_be_a_namespace_are_invalid_arguments() {
         ] {
             let error = Journal::open_system(namespace.clone()).unwrap_err();
             assert!(
-                matches!(error, Error::InvalidArgument { .. }),
+                matches!(
+                    error,
+                    Error::InvalidArgument {
+                        what: "namespace",
+                        ..
+                    }
+                ),
                 "{namespace:?}: {error:?}"
             );
         }

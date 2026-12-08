@@ -172,8 +172,9 @@ pub struct RawJournal {
 }
 
 // SAFETY: libsystemd allows a journal handle to be used from any thread, as long as only
-// one thread uses it at a time. `RawJournal` has no `Sync` impl, and every method takes
-// `&mut self`, so one thread at a time is what Rust enforces.
+// one thread uses it at a time. `RawJournal` has no `Sync` impl (it holds a `NonNull`), so a
+// `&RawJournal`, which is all that the three read-only methods take, cannot reach a second
+// thread; every other method takes `&mut self`. One thread at a time is what Rust enforces.
 unsafe impl Send for RawJournal {}
 
 impl fmt::Debug for RawJournal {
@@ -382,11 +383,15 @@ impl RawJournal {
         let ret = unsafe { ffi::sd_journal_set_data_threshold(self.ptr(), restore) };
         Error::check(SET, ret)?;
         Error::check(CALL, read)?;
-        // SAFETY: on success libsystemd gives `len` readable bytes at `data`. Setting the
-        // data threshold is not among the calls that invalidate them (libsystemd's
-        // documentation: the next `sd_journal_get_data`, `sd_journal_enumerate_data`,
-        // `sd_journal_restart_data`, `sd_journal_next` or `sd_journal_previous`), and the
-        // returned slice borrows `self` mutably, so none of those can happen while it lives.
+        // SAFETY: on success libsystemd gives `len` readable bytes at `data`, valid until
+        // the next call that reads data or moves the read position (the documentation
+        // lists `sd_journal_get_data`, `sd_journal_enumerate_data`, `sd_journal_restart_data`,
+        // `sd_journal_next` and `sd_journal_previous`). `sd_journal_set_data_threshold`,
+        // the one call made since `get_data`, is not among them, and the source confirms
+        // it: in systemd v245, v255, v259 and main, its whole body is the argument checks
+        // and `j->data_threshold = sz`, so it touches neither the mmap cache nor the
+        // decompression buffer that `data` points into. The returned slice borrows `self`
+        // mutably, so no call that could invalidate `data` can happen while it lives.
         unsafe { slice_from_libsystemd(CALL, data, len) }
     }
 
