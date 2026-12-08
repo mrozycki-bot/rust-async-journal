@@ -15,6 +15,7 @@
 //! drives the stream with `futures::executor::block_on` instead of starting Tokio.
 
 use std::error::Error;
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -64,7 +65,13 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<Options, Box<
         match arg.as_str() {
             "--unit" => options.units.push(value("a unit name")?),
             "--priority-at-most" => options.priority = Some(parse_priority(&value("a number")?)?),
-            "--since-usec" => options.since_usec = Some(value("a number")?.parse()?),
+            "--since-usec" => {
+                let text = value("a number")?;
+                let usec = text
+                    .parse()
+                    .map_err(|_| format!("not a number of microseconds: {text}\n{USAGE}"))?;
+                options.since_usec = Some(usec);
+            }
             "--all-fields" => options.all_fields = true,
             _ if !arg.starts_with("--") && directory.is_none() => {
                 directory = Some(PathBuf::from(arg));
@@ -153,18 +160,22 @@ fn run() -> Result<(), Box<dyn Error>> {
         })
     });
 
-    let mut failed = false;
-    futures::executor::block_on(async {
+    // `writeln!` and not `println!`: with `println!`, a closed pipe (`entries DIR | head`)
+    // would panic.
+    let failed = futures::executor::block_on(async {
         let mut lines = lines;
+        let mut out = std::io::stdout().lock();
+        let mut failed = false;
         while let Some(item) = lines.next().await {
             match item {
                 Ok(line) => {
-                    println!(
+                    writeln!(
+                        out,
                         "{} [{}] {}: {}",
                         line.realtime_usec, line.priority, line.unit, line.message
-                    );
+                    )?;
                     for field in &line.fields {
-                        println!("    {field}");
+                        writeln!(out, "    {field}")?;
                     }
                 }
                 // The stream goes on after an error as long as the read position moves.
@@ -174,7 +185,8 @@ fn run() -> Result<(), Box<dyn Error>> {
                 }
             }
         }
-    });
+        Ok::<_, std::io::Error>(failed)
+    })?;
     if failed {
         return Err("some entries could not be read".into());
     }

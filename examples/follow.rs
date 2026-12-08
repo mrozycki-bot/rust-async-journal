@@ -15,6 +15,7 @@
 //! The stream never ends on its own: stop the program with Ctrl-C.
 
 use std::error::Error;
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -137,10 +138,16 @@ async fn run() -> Result<(), Box<dyn Error>> {
 
     while let Some(item) = lines.next().await {
         match item {
-            Ok(line) => println!(
+            // `writeln!` and not `println!`: with `println!`, a closed pipe (`follow | head`)
+            // would panic.
+            Ok(line) => writeln!(
+                std::io::stdout(),
                 "{} [{}] {}: {}",
-                line.realtime_usec, line.priority, line.unit, line.message
-            ),
+                line.realtime_usec,
+                line.priority,
+                line.unit,
+                line.message
+            )?,
             // The stream goes on after an error as long as the read position moves.
             Err(error) => eprintln!("error: {error}"),
         }

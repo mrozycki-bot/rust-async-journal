@@ -20,7 +20,8 @@ pub enum Error {
         errno: i32,
     },
     /// An argument was rejected before any libsystemd call: it contains a NUL byte, it is
-    /// an invalid field name, or there is no Tokio runtime.
+    /// an invalid field name, it is a namespace name that can never be one, or there is no
+    /// Tokio runtime.
     InvalidArgument {
         /// What was rejected, for example `"path"`.
         what: &'static str,

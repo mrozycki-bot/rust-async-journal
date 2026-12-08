@@ -11,9 +11,10 @@
 //! # Requirements
 //!
 //! - Linux. The crate is empty on other systems.
-//! - libsystemd 245 or later (the first version with journal namespaces). **Building** the
-//!   crate needs its development files, because it links to `libsystemd`: `libsystemd-dev` on
-//!   Debian and Ubuntu, `systemd-devel` on Fedora and RHEL.
+//! - libsystemd 245 or later (the first version with journal namespaces); the crate is tested
+//!   against 245, 255 and 261. **Building** the crate needs its development files, because it
+//!   links to `libsystemd`: `libsystemd-dev` on Debian and Ubuntu, `systemd-devel` on Fedora
+//!   and RHEL.
 //! - Rust 1.74 or later.
 //! - [`Journal::follow`] needs Tokio (the crate depends on 1.53.3 or later) and a runtime
 //!   with its IO and time drivers; see [Runtime](#runtime). [`Journal::entries`] needs no
@@ -107,8 +108,11 @@
 //!   returned.
 //! - [`SeekTo::Monotonic`]: the first entry of the given boot at or after a
 //!   `CLOCK_MONOTONIC` time, then onwards in time, **into later boots too** (add a
-//!   `_BOOT_ID` filter to read one boot only). The library resolves this itself, because
-//!   libsystemd's own monotonic seek behaves differently on each version at the edges.
+//!   `_BOOT_ID` filter to read one boot only). If the boot has no entry at or after that
+//!   time, reading starts right after the boot's last entry, so the first entry may be from a
+//!   later boot; if the boot has no entries at all, the stream starts empty, like
+//!   [`SeekTo::Tail`]. The library resolves this itself, because libsystemd's own monotonic
+//!   seek behaves differently on each version at the edges.
 //! - [`SeekTo::Tail`]: "from now on". Only entries that arrive after the stream is **first
 //!   polled** are returned, so with [`Journal::entries`] the stream is empty. The position is
 //!   fixed at the first poll, after all filters are in place, so adding a filter after
@@ -133,7 +137,9 @@
 //! [`Journal::follow`] needs a Tokio runtime with the **IO and time drivers enabled**
 //! (`#[tokio::main]` and `enable_all()` do that; with the builder, `enable_io()` and
 //! `enable_time()`), because it waits for new entries on a file descriptor that it registers
-//! with Tokio's reactor. Polled with no Tokio runtime at all, it yields
+//! with Tokio's reactor. (The time driver is used only when libsystemd asks for a wake-up at
+//! a deadline, which it does for journal files on a network file system; build the runtime
+//! with it anyway.) Polled with no Tokio runtime at all, it yields
 //! `Err(`[`Error::InvalidArgument`]`)` when it first has to wait, instead of panicking; a
 //! runtime built without the drivers cannot be detected, and panics inside Tokio. The stream
 //! holds one more file descriptor than `entries()` does once it has had to wait (see
@@ -144,12 +150,14 @@
 //!
 //! # Errors
 //!
-//! Every error that libsystemd reports is returned as an `Err` item of the stream
-//! ([`Error::Sys`], with the failed call and the `errno`). **The stream continues after an
-//! error only if the read position moved**: a read error (from reading the next entry,
-//! waiting for changes, the tail step of a seek, or creating the file watch) that happens
+//! The functions that open a journal, add a filter or seek return the error of the libsystemd
+//! call that failed. Every error that libsystemd reports while a stream reads is returned as
+//! an `Err` item of the stream ([`Error::Sys`], with the failed call and the `errno`).
+//! **The stream continues after an error only if the read position moved**: a read error
+//! (from reading the next entry, waiting for changes, the tail or monotonic step that
+//! finishes a seek, the re-seek of `follow()`, or creating the file watch) that happens
 //! again at the same position, with no entry in between, is yielded and then ends the stream
-//! (`FusedStream::is_terminated` becomes `true` for a `follow()` stream). So a loop that
+//! (`FusedStream::is_terminated` becomes `true`). So a loop that
 //! prints errors and goes on cannot spin forever, for example in a child process after
 //! `fork()` (where libsystemd fails every call with `ECHILD`: do not use a `Journal` after a
 //! fork) or without a Tokio runtime. Errors that your closure returns, including failed field
@@ -162,9 +170,9 @@
 //!
 //! Depending on the systemd version and the compression of the file, libsystemd can return a
 //! compressed field value cut short at its data threshold (64 KiB by default), without any
-//! error. Of the versions checked (245 to 261) this happens only on systemd 245 reading
-//! XZ-compressed data; uncompressed data and the other algorithms are returned whole, and so
-//! is everything on 255 and 261. journald compresses large fields by default.
+//! error. Of the versions checked (245, 255 and 261) this happens only on systemd 245 reading
+//! XZ-compressed data; uncompressed data and LZ4 are returned whole on 245, and everything is
+//! whole on 255 and 261 (245 cannot write ZSTD). journald compresses large fields by default.
 //!
 //! libsystemd does not say whether a field is compressed, so each value carries a flag:
 //! [`FieldRef::may_be_truncated`] is `false` when the value is certainly complete, and `true`
