@@ -1100,10 +1100,12 @@ fn rule_9_workflow(name: &str, text: &str, is_ci: bool) -> Vec<String> {
 /// adds goes in here in the same change. Removing a job, or making it run something else,
 /// needs the project owner's permission (CONTRIBUTING.md section 6); with `ci-ok` needing
 /// "every other job", a deleted job would otherwise go unnoticed.
-const CI_JOBS: [(&str, &str); 6] = [
+const CI_JOBS: [(&str, &str); 8] = [
     ("standards", "just check 255"),
     ("msrv", "just msrv"),
     ("test", "just test "),
+    ("asan", "just asan"),
+    ("valgrind", "just valgrind"),
     ("verify", "just verify"),
     ("workflows", "just ci-lint"),
     ("ci-ok", "just ci-ok "),
@@ -2330,11 +2332,13 @@ fn rule_9_rejects_broken_workflows() {
 
 /// `GOOD_CI` with every job that `CI_JOBS` requires, and the `concurrency` setting.
 fn complete_ci() -> String {
-    let extra_jobs = ["test", "verify", "workflows"]
+    let extra_jobs = ["test", "asan", "valgrind", "verify", "workflows"]
         .iter()
         .map(|job| {
             let run = match *job {
                 "test" => "just test 255",
+                "asan" => "just asan",
+                "valgrind" => "just valgrind",
                 "verify" => "just verify",
                 _ => "just ci-lint",
             };
@@ -2352,7 +2356,7 @@ fn complete_ci() -> String {
         .replace("  ci-ok:\n", &format!("{extra_jobs}  ci-ok:\n"))
         .replace(
             "needs: [standards, msrv]",
-            "needs: [standards, msrv, test, verify, workflows]",
+            "needs: [standards, msrv, test, asan, valgrind, verify, workflows]",
         )
         .replace(
             "jobs:\n",

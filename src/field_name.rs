@@ -126,6 +126,18 @@ impl<'a> FieldName<'a> {
     /// use [`field_name!`](crate::field_name) for names written in code.
     ///
     /// The error says which rule the name broke.
+    ///
+    /// ```
+    /// use async_journal::{Error, FieldName};
+    ///
+    /// // A name that is only known at run time, for example read from a configuration file.
+    /// let name = String::from("MY_FIELD");
+    /// assert_eq!(FieldName::new(&name)?.as_bytes(), b"MY_FIELD");
+    ///
+    /// let error = FieldName::new("my_field").unwrap_err();
+    /// assert!(matches!(error, Error::InvalidArgument { what: "field name", .. }));
+    /// # Ok::<(), Error>(())
+    /// ```
     pub fn new(name: &'a str) -> Result<Self> {
         let bytes = name.as_bytes();
         match check(bytes) {

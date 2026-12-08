@@ -41,10 +41,12 @@ test version="all":
 check version="255":
     just _docker "{{ version }}" ro _check
 
-# Everything the ci.yml workflow runs: the tests on every image, the minimum Rust version, the libsystemd checks, the workflow lint.
+# Everything the ci.yml workflow runs: the tests on every image, the minimum Rust version, the memory checks, the libsystemd checks, the workflow lint.
 all:
     just test
     just msrv
+    just asan
+    just valgrind
     just verify
     just ci-lint
 
@@ -77,6 +79,10 @@ fuzz cases="20000" version="all":
 # Format all code: cargo fmt, and the compile-fail test files in tests/ui/.
 fmt:
     just _docker 255 rw _fmt
+
+# Rewrite the expected compiler messages of the compile-fail tests (tests/ui/*.stderr), after a new case or a toolchain change; review the diff before committing.
+ui-update:
+    just _docker 255 rw _ui-update
 
 # Run the fixture, follow and corruption tests under Valgrind in the latest image; the fuzz test gets the given number of seeds.
 valgrind cases="300":
@@ -220,6 +226,13 @@ _fmt:
     cargo fmt --all
     if compgen -G "tests/ui/*.rs" > /dev/null; then rustfmt --edition 2021 tests/ui/*.rs; fi
 
+# Inside a container: write the expected output of the compile-fail tests.
+_ui-update:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export RUSTFLAGS="-D warnings"
+    TRYBUILD=overwrite cargo test --locked --test ui
+
 # Inside a container: the corruption fuzz test with N cases.
 _fuzz cases:
     #!/usr/bin/env bash
@@ -243,7 +256,7 @@ _valgrind cases:
     #!/usr/bin/env bash
     set -euo pipefail
     tests=""
-    for t in read filter seek follow fd_leak corrupt; do
+    for t in open read filter seek errors coop follow fd_leak corrupt; do
         if [ -f "tests/$t.rs" ]; then tests="$tests --test $t"; fi
     done
     if [ -z "$tests" ]; then
@@ -264,7 +277,7 @@ _asan:
     #!/usr/bin/env bash
     set -euo pipefail
     tests=""
-    for t in read filter seek errors corrupt; do
+    for t in open read filter seek errors coop corrupt; do
         if [ -f "tests/$t.rs" ]; then tests="$tests --test $t"; fi
     done
     if [ -z "$tests" ]; then

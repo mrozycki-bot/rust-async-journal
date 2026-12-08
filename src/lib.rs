@@ -10,6 +10,58 @@
 //! and the closure returns an owned value of your own type. The library makes no copies of
 //! journal data; copying is up to the closure.
 //!
+//! # Example
+//!
+//! Read the warnings and errors of two services, from a point in time onwards, as a stream
+//! of owned values:
+//!
+//! ```no_run
+//! use async_journal::{field_name, FieldName, Filter, Journal, Namespace, Priority, SeekTo};
+//! use futures::StreamExt;
+//!
+//! struct Line {
+//!     realtime_usec: u64,
+//!     priority: Option<u8>,
+//!     pid: Option<u32>,
+//!     message: String,
+//! }
+//!
+//! #[tokio::main]
+//! async fn main() -> async_journal::Result<()> {
+//!     // For backups: Journal::open_directory("/backup/journal")?
+//!     let mut journal = Journal::open_system(Namespace::Default)?;
+//!
+//!     journal.add_filter(
+//!         Filter::new()
+//!             .unit("nginx.service")
+//!             .unit("postgresql.service")
+//!             .priority_at_most(Priority::Warning),
+//!     )?;
+//!     journal.seek(SeekTo::Realtime(1_765_000_000_000_000))?;
+//!
+//!     let mut lines = journal.entries(|entry| {
+//!         let realtime_usec = entry.realtime_usec()?;
+//!         let priority = entry
+//!             .field(FieldName::PRIORITY)?
+//!             .and_then(|f| std::str::from_utf8(f.value()).ok()?.parse().ok());
+//!         let pid = entry
+//!             .field(field_name!("_PID"))? // checked at compile time
+//!             .and_then(|f| std::str::from_utf8(f.value()).ok()?.parse().ok());
+//!         let message = entry
+//!             .field(FieldName::MESSAGE)?
+//!             .map(|f| String::from_utf8_lossy(f.value()).into_owned()) // explicit copy
+//!             .unwrap_or_default();
+//!         Ok(Line { realtime_usec, priority, pid, message })
+//!     });
+//!
+//!     while let Some(line) = lines.next().await {
+//!         let line = line?;
+//!         println!("{} [{:?}] {:?} {}", line.realtime_usec, line.priority, line.pid, line.message);
+//!     }
+//!     Ok(())
+//! }
+//! ```
+//!
 //! # Field names
 //!
 //! Field names are [`FieldName`]s. Write names in code with the [`field_name!`] macro,

@@ -169,6 +169,59 @@ impl Journal {
     /// backed-up namespace, pass the namespace folder itself. A folder without journal
     /// files, or with only damaged ones, opens and returns no entries. A path that does not
     /// exist, is not a folder or cannot be read is an error.
+    ///
+    /// # Example
+    ///
+    /// This one runs for real: the hidden lines write a small journal file with
+    /// `systemd-journal-remote`, as the integration tests do, so it needs the test container
+    /// (`just test`).
+    ///
+    /// ```
+    /// use async_journal::{FieldName, Filter, Journal, Priority};
+    /// use futures::StreamExt;
+    ///
+    /// # use std::io::Write;
+    /// # let dir = tempfile::tempdir().unwrap();
+    /// # let mut remote = std::process::Command::new("/lib/systemd/systemd-journal-remote")
+    /// #     .arg("--compress=no")
+    /// #     .arg(format!("--output={}", dir.path().join("backup.journal").display()))
+    /// #     .arg("-")
+    /// #     .stdin(std::process::Stdio::piped())
+    /// #     .stdout(std::process::Stdio::null())
+    /// #     .stderr(std::process::Stdio::null())
+    /// #     .spawn()
+    /// #     .unwrap();
+    /// # let mut export = Vec::new();
+    /// # for (i, (priority, message)) in [(6, "started"), (3, "disk full"), (4, "slow"), (7, "debug")]
+    /// #     .into_iter()
+    /// #     .enumerate()
+    /// # {
+    /// #     write!(
+    /// #         export,
+    /// #         "__REALTIME_TIMESTAMP={}\n_BOOT_ID=0123456789abcdef0123456789abcdef\nPRIORITY={priority}\nMESSAGE={message}\n\n",
+    /// #         1_000_000_000_000_000_u64 + i as u64 * 1_000_000
+    /// #     )
+    /// #     .unwrap();
+    /// # }
+    /// # remote.stdin.take().unwrap().write_all(&export).unwrap();
+    /// # assert!(remote.wait().unwrap().success());
+    /// let mut journal = Journal::open_directory(dir.path())?;
+    /// journal.add_filter(Filter::new().priority_at_most(Priority::Warning))?;
+    ///
+    /// let messages = futures::executor::block_on(
+    ///     journal
+    ///         .entries(|entry| {
+    ///             Ok(entry
+    ///                 .field(FieldName::MESSAGE)?
+    ///                 .map(|f| String::from_utf8_lossy(f.value()).into_owned())
+    ///                 .unwrap_or_default())
+    ///         })
+    ///         .collect::<Vec<_>>(),
+    /// );
+    /// let messages: Vec<String> = messages.into_iter().collect::<Result<_, _>>()?;
+    /// assert_eq!(messages, ["disk full", "slow"]);
+    /// # Ok::<(), async_journal::Error>(())
+    /// ```
     pub fn open_directory(path: impl AsRef<Path>) -> Result<Self> {
         let path = CString::new(path.as_ref().as_os_str().as_bytes())
             .map_err(|_| Error::invalid_argument("path", "contains a NUL byte"))?;

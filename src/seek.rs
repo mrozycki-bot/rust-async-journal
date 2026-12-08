@@ -7,6 +7,16 @@ use crate::sys;
 
 /// A boot ID: the 128-bit identifier that systemd assigns to each boot of the machine,
 /// stored in the journal field `_BOOT_ID`.
+///
+/// ```
+/// use async_journal::{BootId, SeekTo};
+///
+/// let boot = BootId::from_bytes([0xab; 16]);
+/// assert_eq!(boot.to_string(), "abababababababababababababababab");
+/// // The first entry of that boot at or after 5 seconds of its clock, and onwards.
+/// let _seek = SeekTo::Monotonic { boot_id: boot, usec: 5_000_000 };
+/// // The ID of the running system: `BootId::current()?`.
+/// ```
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BootId([u8; 16]);
 

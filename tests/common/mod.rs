@@ -1,19 +1,24 @@
 //! Helpers shared by the integration tests (PLAN.md section 3.5).
 //!
-//! Phase 1 has the basics: the fixture builder, the child-process runner and the timeout
-//! wrapper. The corruption helper (`Corrupt`), the live writer (`LiveWriter`) and
-//! `rotate()` come with the tests that need them.
+//! Phase 1 had the basics: the fixture builder, the child-process runner and the timeout
+//! wrapper. Phase 2 adds what the read-path tests share: reading a whole stream, the
+//! two-boot fixture, compressed fixtures and one damaged-data helper (the start of
+//! `Corrupt`). The live writer (`LiveWriter`) and `rotate()` come with the tests that need
+//! them.
 //!
 //! Every test file that uses these includes them with `#[macro_use] mod common;`.
 
-// Each integration test file is a crate of its own and uses only some of these helpers;
-// the compiler would report the others as unused in that crate.
-#![allow(dead_code)]
+// Each integration test file is a crate of its own and uses only some of these helpers
+// and macros; the compiler would report the others as unused in that crate.
+#![allow(dead_code, unused_macros)]
 
 use std::future::Future;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::time::Duration;
+
+use async_journal::{BootId, FieldName, Journal};
+use futures::StreamExt;
 
 /// The boot ID of every entry made by [`FixtureBuilder::standard`]; the same as in the
 /// `_make-journal` recipe of the justfile.
@@ -114,6 +119,14 @@ impl FixtureBuilder {
     /// `_BOOT_ID=`[`STANDARD_BOOT`], realtime `first_usec + i * 1_000_000` and monotonic
     /// `1_000_000 + i * 1_000_000`.
     pub fn standard(tag: &str, count: u64, first_usec: u64) -> Self {
+        Self::standard_at(tag, count, first_usec, 1_000_000)
+    }
+
+    /// Like [`standard`](Self::standard), with the monotonic time of entry 0 given. Several
+    /// files of one boot (all the standard entries have the same boot ID) need monotonic
+    /// times that move with the realtime ones, because libsystemd orders the entries of one
+    /// boot by their monotonic time.
+    pub fn standard_at(tag: &str, count: u64, first_usec: u64, first_monotonic_usec: u64) -> Self {
         let mut builder = Self::new();
         for i in 0..count {
             let unit = if i % 2 == 0 { "a.service" } else { "b.service" };
@@ -124,7 +137,9 @@ impl FixtureBuilder {
                 ),
                 (
                     "__MONOTONIC_TIMESTAMP",
-                    (1_000_000 + i * 1_000_000).to_string().as_bytes(),
+                    (first_monotonic_usec + i * 1_000_000)
+                        .to_string()
+                        .as_bytes(),
                 ),
                 ("_BOOT_ID", STANDARD_BOOT.as_bytes()),
                 ("MESSAGE", format!("{tag}-{i}").as_bytes()),
@@ -169,11 +184,31 @@ impl FixtureBuilder {
         out
     }
 
-    /// Writes the file `<dir>/<name>` (the name should end in `.journal`).
+    /// Writes the file `<dir>/<name>` (the name should end in `.journal`), uncompressed.
     pub fn write(&self, dir: &Path, name: &str) {
+        self.write_compressed(dir, name, Compress::No);
+    }
+
+    /// Writes the file `<dir>/<name>` the way `compress` says. A compressing writer only
+    /// compresses fields of 512 bytes or more, and which algorithms it can write depends
+    /// on the systemd version: use [`compression_of`] to see what a file really got.
+    pub fn write_compressed(&self, dir: &Path, name: &str, compress: Compress) {
         use std::io::Write;
-        let mut remote = Command::new("/lib/systemd/systemd-journal-remote")
-            .arg("--compress=no")
+        let mut command = Command::new("/lib/systemd/systemd-journal-remote");
+        match compress {
+            Compress::No => {
+                command.arg("--compress=no");
+            }
+            Compress::Default => {
+                command.arg("--compress=yes");
+            }
+            Compress::Algorithm(algorithm) => {
+                command
+                    .arg("--compress=yes")
+                    .env("SYSTEMD_JOURNAL_COMPRESS", algorithm);
+            }
+        }
+        let mut remote = command
             .arg(format!("--output={}", dir.join(name).display()))
             .arg("-")
             .stdin(Stdio::piped())
@@ -191,3 +226,174 @@ impl FixtureBuilder {
         assert!(status.success(), "systemd-journal-remote failed: {status}");
     }
 }
+
+/// How [`FixtureBuilder::write_compressed`] compresses large fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Compress {
+    /// `--compress=no`.
+    No,
+    /// `--compress=yes`: the writer's default algorithm.
+    Default,
+    /// `--compress=yes` with `SYSTEMD_JOURNAL_COMPRESS=<XZ|LZ4|ZSTD>`. Not every systemd
+    /// version honours it (245 writes LZ4 whatever is asked).
+    Algorithm(&'static str),
+}
+
+/// The compression algorithms a journal file uses (`"XZ"`, `"LZ4"`, `"ZSTD"`), read from
+/// the `incompatible_flags` of its header (offset 12).
+pub fn compression_of(path: &Path) -> Vec<&'static str> {
+    let header = std::fs::read(path).expect("read the journal file");
+    let flags = u32::from_le_bytes(
+        header
+            .get(12..16)
+            .expect("the header holds the flags")
+            .try_into()
+            .expect("four bytes"),
+    );
+    [(1, "XZ"), (2, "LZ4"), (8, "ZSTD")]
+        .into_iter()
+        .filter(|(bit, _)| flags & bit != 0)
+        .map(|(_, name)| name)
+        .collect()
+}
+
+/// Damages the data object whose payload (`NAME=value`) is exactly `payload`, by
+/// overwriting its type byte: libsystemd then finds a damaged object where the entry says
+/// the field is (verification/corrupt.c, mode `data`, and DESIGN.md 6.4). The payload must
+/// be in exactly one data object of the file.
+pub fn damage_data_object(path: &Path, payload: &[u8]) {
+    let mut bytes = std::fs::read(path).expect("read the journal file");
+    // A data object is a header and five 8-byte fields before the payload (64 bytes), or 72
+    // in the compact format of systemd 252 and later.
+    let mut hits = Vec::new();
+    for start in 72..bytes.len().saturating_sub(payload.len()) {
+        if bytes.get(start..start + payload.len()) != Some(payload) {
+            continue;
+        }
+        for payload_offset in [64_usize, 72] {
+            let Some(object) = start.checked_sub(payload_offset) else {
+                continue;
+            };
+            let size = bytes
+                .get(object + 8..object + 16)
+                .map(|size| u64::from_le_bytes(size.try_into().expect("eight bytes")));
+            let is_data_object = bytes.get(object) == Some(&1);
+            if object % 8 == 0
+                && is_data_object
+                && size == Some((payload_offset + payload.len()) as u64)
+            {
+                hits.push(object);
+            }
+        }
+    }
+    assert_eq!(hits.len(), 1, "expected one data object, found {hits:?}");
+    bytes[hits[0]] = 0x7f;
+    std::fs::write(path, bytes).expect("write the damaged file");
+}
+
+/// The boot ID with these 32 hexadecimal digits.
+pub fn boot_id(hex: &str) -> BootId {
+    assert_eq!(hex.len(), 32, "a boot ID has 32 hexadecimal digits");
+    let mut bytes = [0_u8; 16];
+    for (i, byte) in bytes.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).expect("hexadecimal digits");
+    }
+    BootId::from_bytes(bytes)
+}
+
+/// `MESSAGE` of the current entry as text.
+pub fn message_of(entry: &mut async_journal::EntryRef<'_>) -> async_journal::Result<String> {
+    Ok(entry
+        .field(FieldName::MESSAGE)?
+        .map(|field| String::from_utf8_lossy(field.value()).into_owned())
+        .unwrap_or_default())
+}
+
+/// Reads the whole stream of `journal` and returns the `MESSAGE` of every entry. Fails on
+/// an error item, checks that the stream stays ended, and runs under [`with_timeout`].
+pub async fn messages(journal: Journal) -> Vec<String> {
+    with_timeout(read_messages(journal)).await
+}
+
+/// [`messages`] without the time limit, for a caller that sets its own.
+pub async fn read_messages(journal: Journal) -> Vec<String> {
+    let mut stream = journal.entries(message_of);
+    let mut out = Vec::new();
+    while let Some(item) = stream.next().await {
+        out.push(item.expect("reading an entry"));
+    }
+    assert!(stream.next().await.is_none(), "an ended stream stays ended");
+    out
+}
+
+/// A list of messages, as owned strings.
+pub fn msgs(list: &[&str]) -> Vec<String> {
+    list.iter().map(|s| (*s).to_owned()).collect()
+}
+
+/// The messages `<tag>-<i>` of [`FixtureBuilder::standard`] for these `i`.
+pub fn tagged(tag: &str, indices: impl IntoIterator<Item = u64>) -> Vec<String> {
+    indices.into_iter().map(|i| format!("{tag}-{i}")).collect()
+}
+
+/// The entries of a [`FixtureBuilder::standard`] fixture (`MESSAGE=<tag>-<i>`) that pass
+/// `keep(i)`.
+pub fn standard_where(tag: &str, count: u64, keep: impl Fn(u64) -> bool) -> Vec<String> {
+    tagged(tag, (0..count).filter(|i| keep(*i)))
+}
+
+/// Boot A of the two-boot fixture.
+pub const BOOT_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+/// Boot B of the two-boot fixture.
+pub const BOOT_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+/// The realtime of `A-0` in the two-boot fixture; `A-i` is `i` seconds later.
+pub const BOOT_A_FIRST_USEC: u64 = 1_000_000_000_000_000;
+/// The realtime of `B-0` in the two-boot fixture (100 s after `A-0`); `B-i` is `i` seconds later.
+pub const BOOT_B_FIRST_USEC: u64 = 1_000_100_000_000_000;
+
+/// The fixture of check V17 and V20 (DESIGN.md 6.12 and 6.18) in `<dir>/two.journal`:
+/// boot A with `A-0` to `A-4` (monotonic 1 to 5 s, realtime from [`BOOT_A_FIRST_USEC`]),
+/// boot B with `B-0` to `B-4` (monotonic 1 to 5 s, realtime from [`BOOT_B_FIRST_USEC`]).
+pub fn two_boot_fixture(dir: &Path) {
+    let mut builder = FixtureBuilder::new();
+    for (tag, boot, first_usec) in [
+        ("A", BOOT_A, BOOT_A_FIRST_USEC),
+        ("B", BOOT_B, BOOT_B_FIRST_USEC),
+    ] {
+        for i in 0..5_u64 {
+            builder = builder.entry(&[
+                (
+                    "__REALTIME_TIMESTAMP",
+                    (first_usec + i * 1_000_000).to_string().as_bytes(),
+                ),
+                (
+                    "__MONOTONIC_TIMESTAMP",
+                    ((i + 1) * 1_000_000).to_string().as_bytes(),
+                ),
+                ("_BOOT_ID", boot.as_bytes()),
+                ("MESSAGE", format!("{tag}-{i}").as_bytes()),
+            ]);
+        }
+    }
+    builder.write(dir, "two.journal");
+}
+
+/// A temporary folder with one standard fixture file in it.
+pub fn standard_dir(tag: &str, count: u64, first_usec: u64) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("create a temporary folder");
+    FixtureBuilder::standard(tag, count, first_usec).write(dir.path(), "test.journal");
+    dir
+}
+
+/// Like [`standard_dir`], for a fixture half a second after the standard one, with monotonic
+/// times that move along with the realtime ones: the entries of two such folders interleave
+/// in time (as in check V9).
+pub fn standard_dir_half_a_second_later(tag: &str, count: u64) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("create a temporary folder");
+    FixtureBuilder::standard_at(tag, count, FIRST_USEC + 500_000, 1_500_000)
+        .write(dir.path(), "test.journal");
+    dir
+}
+
+/// The realtime of entry 0 of the standard fixtures used by the integration tests.
+pub const FIRST_USEC: u64 = 1_000_000_000_000_000;

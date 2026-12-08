@@ -1,0 +1,15 @@
+error[E0080]: evaluation panicked: invalid journal field name: it may contain only A-Z, 0-9 and _
+ --> tests/ui/field_name_lowercase.rs:5:13
+  |
+5 |     let _ = field_name!("message");
+  |             ^^^^^^^^^^^^^^^^^^^^^^ evaluation of `main::N` failed inside this call
+  |
+note: inside `async_journal::__private::new_static`
+ --> /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/core$DIR/panic.rs
+  |
+  = note: the failure occurred here
+  |
+ ::: src/field_name.rs
+  |
+  |                 panic!("invalid journal field name: it may contain only A-Z, 0-9 and _")
+  |                 ------------------------------------------------------------------------ in this macro invocation
