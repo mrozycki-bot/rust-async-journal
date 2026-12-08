@@ -104,7 +104,7 @@ impl Corrupt {
         }
     }
 
-    fn u64_at(&self, offset: usize) -> u64 {
+    pub fn u64_at(&self, offset: usize) -> u64 {
         u64::from_le_bytes(
             self.bytes[offset..offset + 8]
                 .try_into()
@@ -156,6 +156,20 @@ impl Corrupt {
     /// if the object there is a data object (type 1) whose size is header plus payload. The
     /// payload must be in exactly one data object.
     pub fn damage_data_object(&mut self, payload: &[u8]) {
+        let at = self.data_object_offset(payload);
+        self.bytes[at] = 0x7f;
+    }
+
+    /// The offset of the `n_entries` field (8 bytes) of the data object whose payload is
+    /// exactly `payload`: the number of entries that refer to the data, at 56 bytes into the
+    /// object in both formats.
+    pub fn data_object_n_entries_offset(&self, payload: &[u8]) -> usize {
+        self.data_object_offset(payload) + 56
+    }
+
+    /// The offset of the one data object whose payload is exactly `payload`; see
+    /// [`damage_data_object`](Self::damage_data_object) for how it is found.
+    fn data_object_offset(&self, payload: &[u8]) -> usize {
         let first_byte = *payload.first().expect("a payload");
         let mut hits = Vec::new();
         for start in 72..self.bytes.len().saturating_sub(payload.len()) {
@@ -183,7 +197,7 @@ impl Corrupt {
             }
         }
         assert_eq!(hits.len(), 1, "expected one data object, found {hits:?}");
-        self.bytes[hits[0]] = 0x7f;
+        hits[0]
     }
 
     /// Cuts the file to `len` bytes (it stays as it is if it is shorter).

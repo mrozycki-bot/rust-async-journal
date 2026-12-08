@@ -2,12 +2,13 @@
 //! namespace of its own (`rot1`, `rot2`, `rot3`), because each one rotates or deletes files,
 //! and tests of one binary run at the same time.
 //!
-//! A stream is never polled while journald is writing: each batch of entries is sent, then
-//! the test waits until journald has written all of it (a fresh reader sees it), and only
-//! then reads it through the `follow()` stream. libsystemd has a race that makes a reader
-//! that looks at a file during the final append of a batch miss that last entry (when a match
-//! is set, as here) until something else is appended to the file; the C program in
-//! for-owner-review.md, note 60, shows it without this crate.
+//! `follow_reads_every_entry_in_order_through_twenty_rotations` reads while journald writes
+//! and rotates, as PLAN.md 5.10 words it. That includes the final append of every batch, when
+//! libsystemd can hold the last entry back (a match is set, as here) until something else is
+//! appended to the file (DESIGN.md 6.19); `Follow` works around that, and this test is exposed
+//! to it by chance (`an_entry_libsystemd_holds_back_...` in `tests/follow.rs` is the
+//! deterministic regression test). The tests that rotate or delete files at definite points send a
+//! batch, wait until journald has written all of it (a fresh reader sees it), and then read.
 
 #[macro_use]
 mod common;
@@ -47,23 +48,27 @@ fn send(writer: &LiveWriter, tag: &str, range: std::ops::Range<u32>) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs the test container; run just test"]
 async fn follow_reads_every_entry_in_order_through_twenty_rotations() {
-    const BATCH: u32 = 100;
-    const BATCHES: u32 = 20;
+    const COUNT: u32 = 2_000;
     let writer = LiveWriter::new(Some("rot1"));
-    let open = || journal_of("rot1", &writer);
-    let mut stream = open().follow(message_of);
+    let mut stream = journal_of("rot1", &writer).follow(message_of);
+    let reader = tokio::spawn(async move {
+        let read = take_long(&mut stream, COUNT as usize).await;
+        // Nothing more follows: no entry twice.
+        let more = is_pending(&mut stream, Duration::from_millis(300)).await;
+        (read, more)
+    });
 
     let archived_before = archived_files("rot1");
-    let mut read = Vec::new();
-    for batch in 0..BATCHES {
-        send(&writer, "rot", batch * BATCH..(batch + 1) * BATCH);
-        wait_until_written(open, ((batch + 1) * BATCH) as usize).await;
-        read.extend(take_long(&mut stream, BATCH as usize).await);
-        rotate_in_background("rot1").await;
+    // The stream reads while the entries are sent and the files rotated.
+    for i in 0..COUNT {
+        writer.send_message(&format!("rot-{i}"));
+        if i % 100 == 99 {
+            rotate_in_background("rot1").await;
+        }
     }
-    assert_eq!(read, numbered("rot", 0..BATCH * BATCHES));
-    // Nothing more follows: no entry twice.
-    assert!(is_pending(&mut stream, Duration::from_millis(300)).await);
+    let (read, nothing_more) = reader.await.unwrap();
+    assert_eq!(read, numbered("rot", 0..COUNT));
+    assert!(nothing_more, "an entry arrived after the last one");
 
     // The premise: the 20 rotations made at least 20 new archived files (`rotate` waits for
     // each one), so the stream crossed that many files. Not exactly 20: journald also

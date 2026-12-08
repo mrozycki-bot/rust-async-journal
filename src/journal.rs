@@ -1,6 +1,6 @@
 //! `Journal` and `Namespace`: opening a journal, filters and seeks (DESIGN.md section 3).
 
-use std::ffi::{c_int, CString};
+use std::ffi::{c_int, CStr, CString};
 use std::fmt;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
@@ -87,6 +87,35 @@ enum MonotonicTarget {
     BootWithoutEntries,
 }
 
+/// Where a [`Follow`] stream seeks to when it re-seeks after a wake-up that found nothing
+/// (the workaround for a libsystemd race, documented on [`Journal::follow`]). Every value
+/// restores the position the stream is at, without delivering an entry twice or losing one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Resume {
+    /// Nothing has been delivered or skipped yet, and the stream started at the head
+    /// (`SeekTo::Head`, no seek, or a tail seek that found no entry): seek to the head again.
+    Head,
+    /// Nothing has been delivered yet, and the stream started at this realtime.
+    Realtime(u64),
+    /// Nothing has been delivered yet, and the stream started at the entry with this cursor,
+    /// which is delivered first if it exists.
+    At(CString),
+    /// Continue after the entry with this cursor: it has been delivered (or, for a tail seek,
+    /// is the last entry that existed at the start and must not be). After the re-seek, that
+    /// entry is read first if it is still there, and skipped.
+    After(CString),
+}
+
+/// What finishing the pending seek achieved (PLAN.md 2.4, step 2).
+#[derive(Debug)]
+pub(crate) struct Started {
+    /// The journal is positioned on an entry that has not been delivered yet, which the
+    /// caller must deliver before calling `next`.
+    pub(crate) positioned: bool,
+    /// Where a re-seek has to go as long as nothing is delivered.
+    pub(crate) resume: Resume,
+}
+
 /// An open journal: the live system journal, or a directory of backup journal files.
 ///
 /// [`entries`](Journal::entries) turns it into a stream that ends at the current end of the
@@ -125,6 +154,10 @@ pub struct Journal {
     /// removes the matches for a moment and puts these back.
     matches: Vec<Vec<u8>>,
     pending: PendingSeek,
+    /// Where `follow()` re-seeks to while nothing has been delivered, as set by the last
+    /// `seek`: the head for a journal that was not seeked. A tail or monotonic seek sets it
+    /// when it is finished.
+    start: Resume,
     /// libsystemd's data threshold, read when the journal was opened.
     threshold: usize,
 }
@@ -149,6 +182,7 @@ impl Journal {
             raw,
             matches: Vec::new(),
             pending: PendingSeek::Nothing,
+            start: Resume::Head,
             threshold,
         })
     }
@@ -254,28 +288,32 @@ impl Journal {
     /// polled, after all filters are in place. If the seek fails, the earlier position is
     /// kept.
     pub fn seek(&mut self, to: SeekTo) -> Result<()> {
-        let pending = match to {
+        let (pending, start) = match to {
             SeekTo::Head => {
                 self.raw.seek_head()?;
-                PendingSeek::Nothing
+                (PendingSeek::Nothing, Resume::Head)
             }
+            // Finished, and `start` set again, when the stream first runs.
             SeekTo::Tail => {
                 self.raw.seek_tail()?;
-                PendingSeek::Tail
+                (PendingSeek::Tail, Resume::Head)
             }
             SeekTo::Realtime(usec) => {
                 self.raw.seek_realtime_usec(usec)?;
-                PendingSeek::Nothing
+                (PendingSeek::Nothing, Resume::Realtime(usec))
             }
-            SeekTo::Monotonic { boot_id, usec } => PendingSeek::Monotonic { boot_id, usec },
+            SeekTo::Monotonic { boot_id, usec } => {
+                (PendingSeek::Monotonic { boot_id, usec }, Resume::Head)
+            }
             SeekTo::Cursor(cursor) => {
                 let cursor = CString::new(cursor)
                     .map_err(|_| Error::invalid_argument("cursor", "contains a NUL byte"))?;
                 self.raw.seek_cursor(&cursor)?;
-                PendingSeek::Nothing
+                (PendingSeek::Nothing, Resume::At(cursor))
             }
         };
         self.pending = pending;
+        self.start = start;
         Ok(())
     }
 
@@ -348,13 +386,43 @@ impl Journal {
     /// limit of open files. A stream that never has to wait never creates it. It is closed
     /// when the stream is dropped.
     ///
+    /// # A libsystemd race that the stream works around
+    ///
+    /// With a filter set, libsystemd can fail to return an entry that is already in the
+    /// journal file. If a reader calls `sd_journal_next` while journald is still appending an
+    /// entry, it can get "no more entries" for it, and then keeps getting that until
+    /// *another* entry is appended to the same file. The entry is then returned first, so
+    /// the order is kept, but on a quiet system the last entry of a burst can stay hidden for
+    /// a long time. A freshly opened `Journal` sees it at once, and `sd_journal_process` does
+    /// not help; without a filter it does not happen. It was seen with libsystemd 245, 255
+    /// and 261, and the cause is in how libsystemd caches the number of entries of a file
+    /// (DESIGN.md 6.19).
+    ///
+    /// The stream works around this. Before it waits, it remembers the cursor of the last
+    /// entry it delivered. Whenever it has been woken (the journal's fd became readable, or
+    /// libsystemd's deadline passed) and `sd_journal_process` has run, and the first read
+    /// then finds nothing, it seeks to that cursor, reads the entry it delivered before (and
+    /// skips it, so nothing is delivered twice) and reads once more, which finds an entry
+    /// that was held back. If it has delivered nothing yet, it repeats the seek that started
+    /// it instead (a tail seek, or a monotonic seek that ended after the last entry of its
+    /// boot, are remembered as "after that entry"). This is done at most once per wake-up,
+    /// never in a loop, so an idle stream does not spin.
+    ///
+    /// The cost is one `sd_journal_get_cursor` per wait that followed at least one entry, and
+    /// one seek and a read per wake-up that finds nothing. A stream with a filter on a busy
+    /// journal is woken by every entry that other readers want, matching or not, and pays for
+    /// the seek each time (libsystemd looks the position up in every journal file). A stream
+    /// without a filter pays it only for wake-ups that bring no entry, which are rare.
+    /// [`entries`](Journal::entries) cannot work around it, since it does not wait, so on a
+    /// journal that is being written it may end before the newest entry.
+    ///
     /// # Errors
     ///
     /// As for [`entries`](Journal::entries): every error libsystemd reports is an `Err`
     /// item, and the stream goes on as long as the read position moved. This includes
-    /// errors from waiting (`sd_journal_process`, creating the watch). A read error that
-    /// happens again at the same position, with no entry in between, is yielded and then
-    /// ends the stream. Errors from `f` never end it.
+    /// errors from waiting (`sd_journal_process`, creating the watch) and from the seek
+    /// described above. A read error that happens again at the same position, with no entry
+    /// in between, is yielded and then ends the stream. Errors from `f` never end it.
     ///
     /// # Cooperative scheduling
     ///
@@ -387,32 +455,59 @@ impl Journal {
         self.raw.cursor().ok()
     }
 
+    /// The cursor of the entry libsystemd is positioned on.
+    pub(crate) fn current_cursor(&self) -> Result<CString> {
+        self.raw.cursor()
+    }
+
+    /// `sd_journal_test_cursor`: is the current entry the one with this cursor?
+    pub(crate) fn test_cursor(&mut self, cursor: &CStr) -> Result<bool> {
+        self.raw.test_cursor(cursor)
+    }
+
+    /// Seeks again to `resume`, the position `Follow` re-seeks to after a wake-up that
+    /// found nothing. A seek that fails leaves the position as it was.
+    pub(crate) fn reseek(&mut self, resume: &Resume) -> Result<()> {
+        match resume {
+            Resume::Head => self.raw.seek_head(),
+            Resume::Realtime(usec) => self.raw.seek_realtime_usec(*usec),
+            Resume::At(cursor) | Resume::After(cursor) => self.raw.seek_cursor(cursor),
+        }
+    }
+
     /// Finishes the seek that `seek` only started, now that all filters are in place.
-    /// Returns `true` if the journal is then positioned on an entry that has not been
-    /// delivered yet, which the caller must deliver before calling `next`.
+    /// Says whether the journal is then positioned on an entry that has not been delivered
+    /// yet, which the caller must deliver before calling `next`, and where a re-seek goes.
     ///
     /// If it fails, the seek stays pending, so the next call tries again.
-    pub(crate) fn finish_pending_seek(&mut self) -> Result<bool> {
-        let positioned = match self.pending {
-            PendingSeek::Nothing => false,
-            PendingSeek::Tail => {
-                self.step_to_tail()?;
-                false
-            }
+    pub(crate) fn finish_pending_seek(&mut self) -> Result<Started> {
+        let started = match self.pending {
+            PendingSeek::Nothing => Started {
+                positioned: false,
+                resume: self.start.clone(),
+            },
+            PendingSeek::Tail => Started {
+                positioned: false,
+                resume: self.step_to_tail()?,
+            },
             PendingSeek::Monotonic { boot_id, usec } => self.resolve_monotonic(boot_id, usec)?,
         };
         self.pending = PendingSeek::Nothing;
-        Ok(positioned)
+        Ok(started)
     }
 
     /// The tail step (PLAN.md A2), after `sd_journal_seek_tail` and with all filters in
     /// place: `sd_journal_previous`, or `sd_journal_seek_head` if nothing matches yet, so
     /// that every entry added later is returned on every libsystemd version (DESIGN.md 6.5).
-    fn step_to_tail(&mut self) -> Result<()> {
+    ///
+    /// Returns where a re-seek goes: after the entry `previous` landed on, which must not be
+    /// delivered, or the head if there is none.
+    fn step_to_tail(&mut self) -> Result<Resume> {
         if self.raw.previous()? {
-            Ok(())
+            Ok(Resume::After(self.raw.cursor()?))
         } else {
-            self.raw.seek_head()
+            self.raw.seek_head()?;
+            Ok(Resume::Head)
         }
     }
 
@@ -425,9 +520,8 @@ impl Journal {
         Ok(())
     }
 
-    /// Resolves `SeekTo::Monotonic` to an exact entry (DESIGN.md 4.3a). Returns `true` if
-    /// the journal ends up positioned on an entry that must still be delivered.
-    fn resolve_monotonic(&mut self, boot_id: BootId, usec: u64) -> Result<bool> {
+    /// Resolves `SeekTo::Monotonic` to an exact entry (DESIGN.md 4.3a).
+    fn resolve_monotonic(&mut self, boot_id: BootId, usec: u64) -> Result<Started> {
         // The caller's filters are put back whatever the lookup did.
         let target = self.look_up_monotonic(boot_id, usec);
         let restored = self.restore_matches();
@@ -436,7 +530,10 @@ impl Journal {
         match target {
             MonotonicTarget::At(cursor) => {
                 self.raw.seek_cursor(&cursor)?;
-                Ok(false)
+                Ok(Started {
+                    positioned: false,
+                    resume: Resume::At(cursor),
+                })
             }
             MonotonicTarget::After(last) => {
                 // The first entry after the boot's last one. `seek_cursor` and `next` land
@@ -444,16 +541,22 @@ impl Journal {
                 // one is skipped, and only that one. If the filter excludes it, `next`
                 // already landed on the first matching entry after it, which is delivered.
                 self.raw.seek_cursor(&last)?;
-                if self.raw.next()? {
-                    Ok(!self.raw.test_cursor(&last)?)
+                let positioned = if self.raw.next()? {
+                    !self.raw.test_cursor(&last)?
                 } else {
-                    Ok(false)
-                }
+                    false
+                };
+                Ok(Started {
+                    positioned,
+                    resume: Resume::After(last),
+                })
             }
             MonotonicTarget::BootWithoutEntries => {
                 self.raw.seek_tail()?;
-                self.step_to_tail()?;
-                Ok(false)
+                Ok(Started {
+                    positioned: false,
+                    resume: self.step_to_tail()?,
+                })
             }
         }
     }
@@ -656,6 +759,53 @@ mod tests {
             .seek(SeekTo::Monotonic { boot_id, usec: 1 })
             .unwrap();
         assert_eq!(journal.pending, PendingSeek::Monotonic { boot_id, usec: 1 });
+    }
+
+    #[test]
+    fn each_kind_of_seek_sets_where_a_re_seek_goes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut journal = Journal::open_directory(dir.path()).unwrap();
+        // A journal that was not seeked is at its head.
+        assert_eq!(journal.start, Resume::Head);
+
+        journal.seek(SeekTo::Realtime(7)).unwrap();
+        assert_eq!(journal.start, Resume::Realtime(7));
+        journal.seek(SeekTo::Head).unwrap();
+        assert_eq!(journal.start, Resume::Head);
+        let cursor =
+            "s=0123456789abcdef0123456789abcdef;i=1;b=0123456789abcdef0123456789abcdef;m=1;t=1;x=1";
+        journal.seek(SeekTo::Cursor(cursor.to_owned())).unwrap();
+        assert_eq!(journal.start, Resume::At(CString::new(cursor).unwrap()));
+        // Tail and monotonic seeks only know it when they are finished (on an empty
+        // folder, a tail seek finds no entry and starts at the head).
+        journal.seek(SeekTo::Tail).unwrap();
+        assert_eq!(journal.start, Resume::Head);
+        let started = journal.finish_pending_seek().unwrap();
+        assert!(!started.positioned);
+        assert_eq!(started.resume, Resume::Head);
+        // A seek that fails changes nothing.
+        assert!(journal.seek(SeekTo::Cursor("garbage".to_owned())).is_err());
+        assert_eq!(journal.start, Resume::Head);
+    }
+
+    #[test]
+    fn a_re_seek_goes_where_the_resume_position_says() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut journal = Journal::open_directory(dir.path()).unwrap();
+        let cursor = CString::new(
+            "s=0123456789abcdef0123456789abcdef;i=1;b=0123456789abcdef0123456789abcdef;m=1;t=1;x=1",
+        )
+        .unwrap();
+        for resume in [
+            Resume::Head,
+            Resume::Realtime(5),
+            Resume::At(cursor.clone()),
+            Resume::After(cursor),
+        ] {
+            assert_eq!(journal.reseek(&resume), Ok(()), "{resume:?}");
+            // An empty folder has nothing to find.
+            assert_eq!(journal.next(), Ok(false), "{resume:?}");
+        }
     }
 
     #[test]

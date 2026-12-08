@@ -13,7 +13,7 @@ use tokio::time::{Instant, Sleep};
 
 use crate::entry::EntryRef;
 use crate::error::{Error, Result};
-use crate::journal::Journal;
+use crate::journal::{Journal, Resume};
 use crate::sys::{self, JournalWatch};
 
 /// What the error rule of PLAN.md A10 decides after a read error.
@@ -86,6 +86,14 @@ pub(crate) struct Core {
     positioned: bool,
     ended: bool,
     rule: ErrorRule<Option<CString>>,
+    /// `Follow` only: where to re-seek to after a wake-up that found nothing (see
+    /// [`Core::step_after_wake`]).
+    resume: Resume,
+    /// An entry has been delivered since `resume` was last brought up to date.
+    moved_on: bool,
+    /// Set by a re-seek to `Resume::After(cursor)`: the first entry read may be the one with
+    /// this cursor, which has been delivered already, and is skipped.
+    skip: Option<CString>,
 }
 
 impl fmt::Debug for Core {
@@ -105,6 +113,9 @@ impl Core {
             positioned: false,
             ended: false,
             rule: ErrorRule::new(),
+            resume: Resume::Head,
+            moved_on: false,
+            skip: None,
         }
     }
 
@@ -143,9 +154,10 @@ impl Core {
         }
         if !self.started {
             match self.journal.finish_pending_seek() {
-                Ok(positioned) => {
+                Ok(started) => {
                     self.started = true;
-                    self.positioned = positioned;
+                    self.positioned = started.positioned;
+                    self.resume = started.resume;
                 }
                 // The seek stays pending, so the next step tries again; the error rule ends
                 // the stream if it keeps failing at the same position.
@@ -156,7 +168,7 @@ impl Core {
             self.positioned = false;
             true
         } else {
-            match self.journal.next() {
+            match self.advance() {
                 Ok(moved) => moved,
                 Err(error) => return Step::Item(self.read_error(error)),
             }
@@ -165,8 +177,66 @@ impl Core {
             return Step::CaughtUp;
         }
         self.rule.entry();
+        self.moved_on = true;
         let mut entry = self.journal.entry();
         Step::Item(f(&mut entry))
+    }
+
+    /// `sd_journal_next`, except right after a re-seek to an entry that has been delivered
+    /// (`skip`): if the entry it lands on is that one, it is passed over.
+    ///
+    /// If `test_cursor` or the second `next` fails, the journal is on the delivered entry,
+    /// and the next call reads the one after it, so nothing is delivered twice or lost.
+    fn advance(&mut self) -> Result<bool> {
+        let moved = self.journal.next()?;
+        let Some(delivered) = self.skip.take() else {
+            return Ok(moved);
+        };
+        if moved && self.journal.test_cursor(&delivered)? {
+            return self.journal.next();
+        }
+        Ok(moved)
+    }
+
+    /// `Follow` only, before it waits: remembers where it is, if an entry has been delivered
+    /// since the last time, so that a re-seek after the wake-up can return to it. The cursor
+    /// has to be read here: once `sd_journal_process` has run, libsystemd may have forgotten
+    /// the current entry (it drops the current file when it is rotated away).
+    ///
+    /// This is one `sd_journal_get_cursor` per wait that followed at least one entry.
+    pub(crate) fn remember_position(&mut self) -> Result<()> {
+        if self.moved_on {
+            self.resume = Resume::After(self.journal.current_cursor()?);
+            self.moved_on = false;
+        }
+        Ok(())
+    }
+
+    /// `Follow` only: like [`step`](Core::step), for the first step after
+    /// `sd_journal_process` has run (an inotify wake-up, or the deadline of
+    /// `sd_journal_get_timeout`).
+    ///
+    /// If that step finds nothing, libsystemd may be holding an entry back (a race with a
+    /// match set, documented on `Journal::follow`), so the journal is seeked again to where
+    /// the stream is (`resume`) and read once more. The seek makes libsystemd look at the
+    /// files afresh. This happens at most once per wake-up, never in a loop. As always,
+    /// everything is inside this one call, so nothing is lost if the stream is dropped.
+    pub(crate) fn step_after_wake<T, F>(&mut self, f: &mut F) -> Step<T>
+    where
+        F: FnMut(&mut EntryRef<'_>) -> Result<T>,
+    {
+        match self.step(f) {
+            Step::CaughtUp => {}
+            other => return other,
+        }
+        if let Err(error) = self.journal.reseek(&self.resume) {
+            return Step::Item(self.read_error(error));
+        }
+        self.skip = match &self.resume {
+            Resume::After(cursor) => Some(cursor.clone()),
+            Resume::Head | Resume::Realtime(_) | Resume::At(_) => None,
+        };
+        self.step(f)
     }
 }
 
@@ -410,8 +480,15 @@ where
         // `Pending` below drops `coop` without `made_progress`, which gives the budget back.
         let coop = ready!(tokio::task::coop::poll_proceed(cx));
         let mut timer_fired = false;
+        // Whether `sd_journal_process` has run since the last step.
+        let mut woken = false;
         loop {
-            match this.core.step(&mut this.f) {
+            let step = if std::mem::take(&mut woken) {
+                this.core.step_after_wake(&mut this.f)
+            } else {
+                this.core.step(&mut this.f)
+            };
+            match step {
                 Step::Item(item) => {
                     coop.made_progress();
                     return Poll::Ready(Some(item));
@@ -419,9 +496,14 @@ where
                 Step::Ended => return Poll::Ready(None),
                 Step::CaughtUp => {}
             }
+            if let Err(error) = this.core.remember_position() {
+                coop.made_progress();
+                return Poll::Ready(Some(this.core.read_error(error)));
+            }
             match this.wait(cx) {
-                Ok(Waited::Changed) => {}
+                Ok(Waited::Changed) => woken = true,
                 Ok(Waited::TimerFired) => {
+                    woken = true;
                     // A deadline that is already past again after `process` would make this
                     // loop spin; go through the scheduler instead.
                     if timer_fired {
