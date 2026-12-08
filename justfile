@@ -67,13 +67,13 @@ lock:
 msrv:
     just _docker 245 ro _msrv
 
-# Run the corruption fuzz test (tests/corrupt.rs) with the given number of cases, on every image (or one).
-fuzz cases="20000" version="all":
+# Run the corruption fuzz test (tests/corrupt.rs) with the given number of cases, on every image (or one); a seed repeats that one case.
+fuzz cases="20000" version="all" seed="":
     #!/usr/bin/env bash
     set -euo pipefail
     for v in $(just _versions "{{ version }}"); do
         echo "################ just fuzz {{ cases }} on image $v"
-        just _docker "$v" ro _fuzz "{{ cases }}"
+        just _docker "$v" ro _fuzz "{{ cases }}" "{{ seed }}"
     done
 
 # Format all code: cargo fmt, and the compile-fail test files in tests/ui/.
@@ -233,13 +233,14 @@ _ui-update:
     export RUSTFLAGS="-D warnings"
     TRYBUILD=overwrite cargo test --locked --test ui
 
-# Inside a container: the corruption fuzz test with N cases.
-_fuzz cases:
+# Inside a container: the corruption fuzz test with N cases, or only the case of one seed.
+_fuzz cases seed="":
     #!/usr/bin/env bash
     set -euo pipefail
     just _start-journald
     export ASYNC_JOURNAL_SYSTEMD_VERSION="$(pkg-config --modversion libsystemd)"
     export RUSTFLAGS="-D warnings"
+    if [ -n "{{ seed }}" ]; then export ASYNC_JOURNAL_FUZZ_SEED="{{ seed }}"; fi
     ASYNC_JOURNAL_FUZZ_CASES={{ cases }} cargo test --locked --test corrupt -- --include-ignored --nocapture fuzz
 
 # Inside a container: tests/fd_trace.rs.

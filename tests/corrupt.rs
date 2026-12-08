@@ -892,7 +892,7 @@ fn fuzz_case(
     }
     match result {
         Err(message) => Err(format!(
-            "{message}\n  repeat with ASYNC_JOURNAL_FUZZ_SEED={seed}\n  changes: {changes:?}"
+            "{message}\n  repeat with: just fuzz 1 <image> {seed}  (or ASYNC_JOURNAL_FUZZ_SEED={seed} in a test container)\n  changes: {changes:?}"
         )),
         Ok(None) => Ok(()),
         Ok(Some(report)) => {
