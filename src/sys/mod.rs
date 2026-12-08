@@ -161,7 +161,12 @@ unsafe fn slice_from_libsystemd<'a>(
 /// It closes the handle when dropped, and has one method per libsystemd call the crate
 /// uses. Every method takes `&mut self`, even where libsystemd only reads, so the borrow
 /// checker keeps data borrowed from libsystemd (`get_data`, `enumerate_data`) from being
-/// used after a call that invalidates it.
+/// used after a call that invalidates it. The exceptions are the three that return owned
+/// values and are not on libsystemd's list of calls that invalidate that data
+/// (`realtime_usec`, `monotonic_usec` and `cursor`): they take `&self`, so the entry that a
+/// stream lends to the user's closure can read them through a shared reference, as
+/// DESIGN.md section 3 says. `RawJournal` is not `Sync`, so a shared reference never
+/// reaches a second thread.
 pub struct RawJournal {
     handle: NonNull<ffi::SdJournal>,
 }
@@ -196,7 +201,7 @@ impl RawJournal {
         }
     }
 
-    fn ptr(&mut self) -> *mut ffi::SdJournal {
+    fn ptr(&self) -> *mut ffi::SdJournal {
         self.handle.as_ptr()
     }
 
@@ -298,7 +303,7 @@ impl RawJournal {
     }
 
     /// `sd_journal_get_realtime_usec` of the current entry.
-    pub fn realtime_usec(&mut self) -> Result<u64> {
+    pub fn realtime_usec(&self) -> Result<u64> {
         let mut usec = 0_u64;
         // SAFETY: `handle` is open, and `usec` is a valid, writable `u64`.
         let ret = unsafe { ffi::sd_journal_get_realtime_usec(self.ptr(), &mut usec) };
@@ -307,7 +312,7 @@ impl RawJournal {
     }
 
     /// `sd_journal_get_monotonic_usec` of the current entry: the time and the boot ID.
-    pub fn monotonic_usec(&mut self) -> Result<(u64, SdId128)> {
+    pub fn monotonic_usec(&self) -> Result<(u64, SdId128)> {
         let mut usec = 0_u64;
         let mut boot = SdId128::from_bytes([0; 16]);
         // SAFETY: `handle` is open, and `usec` and `boot` are valid, writable values.
@@ -318,7 +323,7 @@ impl RawJournal {
 
     /// `sd_journal_get_cursor` of the current entry. The string libsystemd allocates is
     /// copied, then freed.
-    pub fn cursor(&mut self) -> Result<CString> {
+    pub fn cursor(&self) -> Result<CString> {
         const CALL: &str = "sd_journal_get_cursor";
         let mut raw: *mut c_char = ptr::null_mut();
         // SAFETY: `handle` is open, and `raw` is a valid out-pointer.
@@ -352,6 +357,36 @@ impl RawJournal {
         // SAFETY: on success libsystemd gives `len` readable bytes at `data`, valid until
         // the next call that uses this handle. The returned slice borrows `self`
         // mutably, so no such call can happen while it lives.
+        unsafe { slice_from_libsystemd(CALL, data, len) }
+    }
+
+    /// Like `get_data`, but reads the value whole: sets the data threshold to 0, reads, and
+    /// sets it to `restore` again before returning (DESIGN.md "Large values").
+    ///
+    /// If setting either threshold fails, that error is returned; when it is the second
+    /// one, the threshold stays 0 (a later `get_data` then reads whole, which only makes a
+    /// "may be cut short" flag more cautious than it needs to be).
+    pub fn get_data_whole(&mut self, field: &CStr, restore: usize) -> Result<&[u8]> {
+        const CALL: &str = "sd_journal_get_data";
+        const SET: &str = "sd_journal_set_data_threshold";
+        // SAFETY: `handle` is open.
+        let ret = unsafe { ffi::sd_journal_set_data_threshold(self.ptr(), 0) };
+        Error::check(SET, ret)?;
+        let mut data: *const c_void = ptr::null();
+        let mut len = 0_usize;
+        // SAFETY: `handle` is open, `field` is NUL-terminated, and `data` and `len` are
+        // valid out-pointers.
+        let read =
+            unsafe { ffi::sd_journal_get_data(self.ptr(), field.as_ptr(), &mut data, &mut len) };
+        // SAFETY: `handle` is open.
+        let ret = unsafe { ffi::sd_journal_set_data_threshold(self.ptr(), restore) };
+        Error::check(SET, ret)?;
+        Error::check(CALL, read)?;
+        // SAFETY: on success libsystemd gives `len` readable bytes at `data`. Setting the
+        // data threshold is not among the calls that invalidate them (libsystemd's
+        // documentation: the next `sd_journal_get_data`, `sd_journal_enumerate_data`,
+        // `sd_journal_restart_data`, `sd_journal_next` or `sd_journal_previous`), and the
+        // returned slice borrows `self` mutably, so none of those can happen while it lives.
         unsafe { slice_from_libsystemd(CALL, data, len) }
     }
 

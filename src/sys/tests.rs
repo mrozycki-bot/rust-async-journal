@@ -476,6 +476,29 @@ fn reads_a_fixture_entry_by_entry() {
 
 #[test]
 #[ignore = "needs the test container; run just test"]
+fn get_data_whole_reads_with_threshold_zero_and_puts_the_threshold_back() {
+    let dir = tempfile::tempdir().unwrap();
+    write_fixture(dir.path(), "test.journal", 2);
+    let mut journal = open_dir(dir.path());
+    let default = journal.data_threshold().unwrap();
+    assert_eq!(journal.next(), Ok(true));
+
+    assert_eq!(
+        journal.get_data_whole(&cstr("MESSAGE"), default).unwrap(),
+        b"MESSAGE=sys-0"
+    );
+    assert_eq!(journal.data_threshold(), Ok(default));
+
+    // A missing field is ENOENT, and the threshold is restored then too.
+    assert_eq!(
+        journal.get_data_whole(&cstr("MISSING"), 1234),
+        Err(Error::sys("sd_journal_get_data", libc::ENOENT))
+    );
+    assert_eq!(journal.data_threshold(), Ok(1234));
+}
+
+#[test]
+#[ignore = "needs the test container; run just test"]
 fn a_file_moved_into_the_folder_wakes_the_watch() {
     let staging = tempfile::tempdir().unwrap();
     let dir = tempfile::tempdir().unwrap();
