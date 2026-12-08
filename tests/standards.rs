@@ -5,8 +5,11 @@
 //! toolchain and the lock file). Rules 1 to 3 that need a tool (rustfmt, the compiler,
 //! clippy) are commands in the `_check` recipe of the justfile.
 //!
-//! The scan walks the repository with `std::fs`, skipping `target/` and `.git/`, so it needs
-//! no shell tools and no `git`. It skips this file, which names the patterns it looks for.
+//! The scan walks the repository with `std::fs`, skipping `target/` and `.git/` at the root,
+//! so it needs no shell tools and no `git`. The rules that look at code (comments and
+//! literals blanked out) scan this file too, so a missing comment or an `#[ignore]` here
+//! is found like anywhere else; only the rule that reads string literals (12) skips it,
+//! because this file names the variable it looks for.
 //!
 //! Every rule is a function from file contents to a list of violations. It has two tests
 //! of its own: one runs it on the repository, and others run it on small samples that it
@@ -52,7 +55,10 @@ fn walk(dir: &Path, relative: &str, out: &mut Vec<String>) {
             continue;
         };
         if kind.is_dir() {
-            if name != "target" && name != ".git" {
+            // Only the root's `target/` (Cargo's output) and `.git/` are skipped: a folder
+            // of that name anywhere else would hide files from every rule.
+            let skipped = relative.is_empty() && (name == "target" || name == ".git");
+            if !skipped {
                 walk(&entry.path(), &path, out);
             }
         } else {
@@ -73,11 +79,10 @@ fn read_repo_file(path: &str) -> Option<String> {
     fs::read_to_string(repo_root().join(path)).ok()
 }
 
-/// The repository's files with the given extension, except this one.
+/// The repository's files with the given extension.
 fn repo_files_with_extension(extension: &str) -> Vec<SourceFile> {
     repo_paths()
         .into_iter()
-        .filter(|path| path != "tests/standards.rs")
         .filter(|path| path.rsplit('.').next() == Some(extension))
         .filter_map(|path| read_repo_file(&path).map(|text| SourceFile { path, text }))
         .collect()
@@ -599,6 +604,65 @@ fn rule_7_ignore(files: &[SourceFile]) -> Vec<String> {
     violations
 }
 
+/// An `ignore` in the info string of a doc-test code fence skips the test like `#[ignore]`
+/// does, so it is held to the same rule: there is no allowed form.
+fn rule_7_doc_test_ignore(files: &[SourceFile]) -> Vec<String> {
+    let mut violations = Vec::new();
+    for file in files.iter().filter(|f| {
+        f.path.ends_with(".rs")
+            && (f.path.starts_with("src/")
+                || f.path.starts_with("tests/")
+                || f.path.starts_with("examples/"))
+    }) {
+        for (index, line) in file.text.lines().enumerate() {
+            let trimmed = line.trim_start();
+            let Some(doc) = trimmed
+                .strip_prefix("///")
+                .or_else(|| trimmed.strip_prefix("//!"))
+            else {
+                continue;
+            };
+            let doc = doc.trim_start();
+            let Some(info) = doc.strip_prefix("```").or_else(|| doc.strip_prefix("~~~")) else {
+                continue;
+            };
+            let ignored = info
+                .split(|c: char| c == ',' || c.is_whitespace())
+                .any(|token| token.starts_with("ignore"));
+            if ignored {
+                violations.push(format!(
+                    "{}:{}: a doc test marked `ignore` is a skipped test",
+                    file.path,
+                    index + 1
+                ));
+            }
+        }
+    }
+    violations
+}
+
+// ---------------------------------------------------------------------------------------
+// Rule 1 (continued): nothing is excluded from rustfmt
+
+/// `#[rustfmt::skip]` and `cfg_attr(rustfmt, ...)` would leave code unformatted without
+/// `cargo fmt --check` noticing, so no attribute may mention rustfmt.
+fn rule_1_rustfmt_skip(files: &[SourceFile]) -> Vec<String> {
+    let mut violations = Vec::new();
+    for file in files.iter().filter(|f| f.path.ends_with(".rs")) {
+        let code = code_only(&file.text);
+        for attribute in attributes(&code) {
+            if has_word(attribute.text(&code), "rustfmt") {
+                violations.push(format!(
+                    "{}:{}: an attribute that mentions rustfmt: code is formatted with nothing skipped",
+                    file.path,
+                    attribute.first_line + 1
+                ));
+            }
+        }
+    }
+    violations
+}
+
 // ---------------------------------------------------------------------------------------
 // Rule 8: the lint configuration is exactly the one in CONTRIBUTING.md section 3
 
@@ -1032,6 +1096,102 @@ fn rule_9_workflow(name: &str, text: &str, is_ci: bool) -> Vec<String> {
     violations
 }
 
+/// The jobs of `ci.yml` (PLAN.md 3.6) and the recipe each one runs. A job that a later phase
+/// adds goes in here in the same change. Removing a job, or making it run something else,
+/// needs the project owner's permission (CONTRIBUTING.md section 6); with `ci-ok` needing
+/// "every other job", a deleted job would otherwise go unnoticed.
+const CI_JOBS: [(&str, &str); 6] = [
+    ("standards", "just check 255"),
+    ("msrv", "just msrv"),
+    ("test", "just test "),
+    ("verify", "just verify"),
+    ("workflows", "just ci-lint"),
+    ("ci-ok", "just ci-ok "),
+];
+
+/// The jobs of `nightly.yml`.
+const NIGHTLY_JOBS: [(&str, &str); 1] = [("latest-deps", "just test-latest-deps")];
+
+/// The images the `test` job runs on.
+const TEST_IMAGES: [&str; 3] = ["245", "255", "latest"];
+
+/// Every job in `required` exists and has a step that runs its recipe. The `test` job also
+/// runs every image and does not stop at the first failing one, and `ci.yml` cancels older
+/// runs of a pull request only (`is_ci`).
+fn rule_9_required_jobs(
+    name: &str,
+    text: &str,
+    required: &[(&str, &str)],
+    is_ci: bool,
+) -> Vec<String> {
+    let mut violations = Vec::new();
+    let lines = yaml_lines(text);
+    let Some(jobs_index) = lines
+        .iter()
+        .position(|l| l.indent == 0 && l.text == "jobs:")
+    else {
+        return vec![format!("{name}: no `jobs:`")];
+    };
+    let jobs = yaml_block(&lines, jobs_index);
+    let job_indent = jobs.first().map_or(2, |l| l.indent);
+    for (job, recipe) in required {
+        let header = format!("{job}:");
+        let Some(offset) = jobs
+            .iter()
+            .position(|l| l.indent == job_indent && l.text == header)
+        else {
+            violations.push(format!("{name}: the job `{job}` is missing"));
+            continue;
+        };
+        let body = yaml_block(jobs, offset);
+        let runs_recipe = body.iter().any(|l| {
+            let item = l.text.strip_prefix("- ").unwrap_or(&l.text);
+            item.strip_prefix("run:")
+                .is_some_and(|value| unquote(value).starts_with(recipe))
+                // The lines of a `run: |` block.
+                || item.starts_with(recipe)
+        });
+        if !runs_recipe {
+            violations.push(format!(
+                "{name}: the job `{job}` does not run `{}`",
+                recipe.trim_end()
+            ));
+        }
+        if *job == "test" && is_ci {
+            let compact = without_whitespace(
+                &body
+                    .iter()
+                    .map(|l| l.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            );
+            for image in TEST_IMAGES {
+                if !compact.contains(image) {
+                    violations.push(format!(
+                        "{name}: the job `test` does not run on image {image}"
+                    ));
+                }
+            }
+            if !compact.contains("fail-fast:false") {
+                violations.push(format!(
+                    "{name}: the job `test` must set `fail-fast: false`, so one image does not hide the others"
+                ));
+            }
+        }
+    }
+    if is_ci {
+        let cancels_only_prs = lines
+            .iter()
+            .any(|l| l.text.starts_with("cancel-in-progress:") && l.text.contains("pull_request"));
+        if !cancels_only_prs {
+            violations.push(format!(
+                "{name}: `concurrency` must set `cancel-in-progress` for pull requests only (runs on main are never cancelled)"
+            ));
+        }
+    }
+    violations
+}
+
 fn rule_9_workflows(files: &[SourceFile]) -> Vec<String> {
     let mut violations = Vec::new();
     for required in [".github/workflows/ci.yml", ".github/workflows/nightly.yml"] {
@@ -1043,11 +1203,18 @@ fn rule_9_workflows(files: &[SourceFile]) -> Vec<String> {
         f.path.starts_with(".github/workflows/")
             && (f.path.ends_with(".yml") || f.path.ends_with(".yaml"))
     }) {
-        violations.extend(rule_9_workflow(
-            &file.path,
-            &file.text,
-            file.path == ".github/workflows/ci.yml",
-        ));
+        let is_ci = file.path == ".github/workflows/ci.yml";
+        violations.extend(rule_9_workflow(&file.path, &file.text, is_ci));
+        if is_ci {
+            violations.extend(rule_9_required_jobs(&file.path, &file.text, &CI_JOBS, true));
+        } else if file.path == ".github/workflows/nightly.yml" {
+            violations.extend(rule_9_required_jobs(
+                &file.path,
+                &file.text,
+                &NIGHTLY_JOBS,
+                false,
+            ));
+        }
     }
     violations
 }
@@ -1126,7 +1293,10 @@ const CHILD_VARIABLE: &str = "ASYNC_JOURNAL_CHILD";
 fn rule_12_child_variable(files: &[SourceFile]) -> Vec<String> {
     let mut violations = Vec::new();
     for file in files.iter().filter(|f| {
-        f.path.ends_with(".rs") && (f.path.starts_with("src/") || f.path.starts_with("tests/"))
+        f.path.ends_with(".rs")
+            && (f.path.starts_with("src/") || f.path.starts_with("tests/"))
+            // This file names the variable in the samples of this rule.
+            && f.path != "tests/standards.rs"
     }) {
         let code = lex(&file.text, true);
         let mut macro_ranges = Vec::new();
@@ -1154,6 +1324,254 @@ fn rule_12_child_variable(files: &[SourceFile]) -> Vec<String> {
                     line_at(&code, offset) + 1
                 ));
             }
+        }
+    }
+    violations
+}
+
+// ---------------------------------------------------------------------------------------
+// Rule 14: the recipes and the CI files follow CONTRIBUTING.md sections 2, 3 and 6
+
+/// A recipe of the justfile: its name, and its body as logical lines (a line that ends in
+/// `\` is joined with the next), each with its line number. `{{ ... }}` interpolations
+/// are replaced by `X`, so that `+{{ toolchain }}` is one word.
+#[derive(Debug)]
+struct Recipe {
+    name: String,
+    body: Vec<(usize, String)>,
+}
+
+fn justfile_recipes(text: &str) -> Vec<Recipe> {
+    let mut recipes: Vec<Recipe> = Vec::new();
+    let mut open = false;
+    let mut pending: Option<(usize, String)> = None;
+    for (index, raw) in text.lines().enumerate() {
+        let number = index + 1;
+        let indented = raw.starts_with(' ') || raw.starts_with('\t');
+        if raw.trim().is_empty() {
+            continue;
+        }
+        if !indented {
+            open = false;
+            pending = None;
+            if raw.starts_with('#') || raw.contains(":=") || raw.starts_with("set ") {
+                continue;
+            }
+            if let Some((head, _)) = raw.split_once(':') {
+                let name = head
+                    .trim_start_matches('@')
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("");
+                if !name.is_empty() {
+                    recipes.push(Recipe {
+                        name: name.to_owned(),
+                        body: Vec::new(),
+                    });
+                    open = true;
+                }
+            }
+            continue;
+        }
+        if !open {
+            continue;
+        }
+        let mut line = raw.trim().to_owned();
+        while let (Some(start), Some(end)) = (line.find("{{"), line.find("}}")) {
+            if end < start {
+                break;
+            }
+            line.replace_range(start..end + 2, "X");
+        }
+        let (number, mut text) = match pending.take() {
+            Some((first, mut joined)) => {
+                joined.push(' ');
+                joined.push_str(&line);
+                (first, joined)
+            }
+            None => (number, line),
+        };
+        if text.ends_with('\\') {
+            text.pop();
+            pending = Some((number, text));
+            continue;
+        }
+        if let Some(recipe) = recipes.last_mut() {
+            recipe.body.push((number, text));
+        }
+    }
+    recipes
+}
+
+/// What `cargo` is asked to do on a line: the optional `+toolchain`, the subcommand, and
+/// the words after it. `None` if the line runs no cargo command.
+fn cargo_command(line: &str) -> Option<(String, Vec<&str>)> {
+    if line.trim_start().starts_with('#') {
+        return None;
+    }
+    let words: Vec<&str> = line.split_whitespace().collect();
+    let at = words.iter().position(|w| *w == "cargo")?;
+    let mut rest = words.get(at + 1..)?.iter().copied();
+    let mut subcommand = rest.next()?;
+    if subcommand.starts_with('+') {
+        subcommand = rest.next()?;
+    }
+    Some((subcommand.to_owned(), rest.collect()))
+}
+
+/// Recipes that resolve dependencies, so their cargo commands do not use `--locked`
+/// (PLAN.md 3.3).
+const RESOLVING_RECIPES: [&str; 2] = ["_lock", "_test-latest-deps"];
+
+/// Words on a cargo command line that would switch a lint or a warning off or down.
+fn is_lint_switch(word: &str) -> bool {
+    word.starts_with("--allow")
+        || word.starts_with("--warn")
+        || word.starts_with("--cap-lints")
+        || (word.starts_with("-A") && word.len() > 2)
+        || word == "-A"
+        || (word.starts_with("-W") && word.len() > 2)
+        || word == "-W"
+}
+
+/// The mentions of `RUSTFLAGS` and `RUSTDOCFLAGS` in `text`: (line, name, value). The value
+/// is `None` where the name is not assigned with `=` (`unset RUSTFLAGS`, `RUSTFLAGS: ...`
+/// in YAML). A name with a prefix (`CARGO_BUILD_RUSTFLAGS`) is reported with the whole name.
+fn flag_assignments(text: &str) -> Vec<(usize, String, Option<String>)> {
+    let mut found = Vec::new();
+    for (index, line) in text.lines().enumerate() {
+        if line.trim_start().starts_with('#') {
+            continue;
+        }
+        for marker in ["RUSTFLAGS", "RUSTDOCFLAGS"] {
+            for (at, _) in line.match_indices(marker) {
+                let start = line.get(..at).map_or(0, |before| {
+                    before.rfind(|c: char| !is_ident(c)).map_or(0, |p| p + 1)
+                });
+                let name = line.get(start..at + marker.len()).unwrap_or(marker);
+                let after = line.get(at + marker.len()..).unwrap_or("");
+                let value = after
+                    .strip_prefix('=')
+                    .map(|value| match value.chars().next() {
+                        Some(quote @ ('"' | '\'')) => value
+                            .get(1..)
+                            .and_then(|v| v.split(quote).next())
+                            .unwrap_or("")
+                            .to_owned(),
+                        _ => value.split_whitespace().next().unwrap_or("").to_owned(),
+                    });
+                found.push((index + 1, name.to_owned(), value));
+            }
+        }
+    }
+    found
+}
+
+/// The recipes and the files around them keep to CONTRIBUTING.md:
+/// - every cargo command uses `--locked`, except in the recipes that resolve dependencies
+///   (section 6);
+/// - warnings are errors: a recipe that builds, tests or documents sets `RUSTFLAGS`
+///   (and `RUSTDOCFLAGS` for `cargo doc`) to `-D warnings` (section 2);
+/// - no lint is turned off or down on a command line, in `RUSTFLAGS` or in an environment
+///   of CI or an image (sections 2 and 3);
+/// - clippy runs on all targets, with `-D warnings` (section 3).
+///
+/// `justfile` is the text of the justfile; `other_files` are the workflows and the
+/// Dockerfile, which may not set `RUSTFLAGS` at all.
+fn rule_14_commands(justfile: &str, other_files: &[SourceFile]) -> Vec<String> {
+    let mut violations = Vec::new();
+    for recipe in justfile_recipes(justfile) {
+        let resolves = RESOLVING_RECIPES.contains(&recipe.name.as_str());
+        let mut needs_rustflags = false;
+        let mut needs_rustdocflags = false;
+        for (number, line) in &recipe.body {
+            let Some((subcommand, words)) = cargo_command(line) else {
+                continue;
+            };
+            let at =
+                |message: &str| format!("justfile:{number}: recipe `{}`: {message}", recipe.name);
+            let exempt = matches!(subcommand.as_str(), "fmt" | "--version" | "-V");
+            if subcommand == "generate-lockfile" {
+                if !resolves {
+                    violations.push(at("`cargo generate-lockfile` changes Cargo.lock; only `_lock` and `_test-latest-deps` may run it"));
+                }
+            } else if !exempt && !resolves && !words.contains(&"--locked") {
+                violations.push(at(&format!("`cargo {subcommand}` has no `--locked`")));
+            }
+            if matches!(
+                subcommand.as_str(),
+                "build" | "test" | "check" | "clippy" | "doc" | "run" | "bench"
+            ) {
+                needs_rustflags = true;
+            }
+            if subcommand == "doc" {
+                needs_rustdocflags = true;
+            }
+            if subcommand == "clippy" {
+                let all_targets = words.contains(&"--all-targets");
+                let denies = words.windows(3).any(|w| w == ["--", "-D", "warnings"]);
+                if !all_targets || !denies {
+                    violations.push(at(
+                        "clippy must run as `cargo clippy ... --all-targets -- -D warnings`",
+                    ));
+                }
+            }
+            for word in &words {
+                if is_lint_switch(word) {
+                    violations.push(at(&format!(
+                        "`{word}` switches a lint off or down on a command line"
+                    )));
+                }
+            }
+        }
+        let body: String = recipe
+            .body
+            .iter()
+            .map(|(_, line)| line.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        if needs_rustflags && !body.contains("RUSTFLAGS=\"-D warnings") {
+            violations.push(format!(
+                "justfile: recipe `{}` runs cargo without `RUSTFLAGS=\"-D warnings\"`",
+                recipe.name
+            ));
+        }
+        if needs_rustdocflags && !body.contains("RUSTDOCFLAGS=\"-D warnings\"") {
+            violations.push(format!(
+                "justfile: recipe `{}` documents without `RUSTDOCFLAGS=\"-D warnings\"`",
+                recipe.name
+            ));
+        }
+    }
+    for (line, name, value) in flag_assignments(justfile) {
+        let Some(value) = value else {
+            violations.push(format!(
+                "justfile:{line}: {name} is mentioned without being set to a value"
+            ));
+            continue;
+        };
+        // What is left once the allowed flags are taken out must be nothing.
+        let allowed: &[&str] = match name.as_str() {
+            "RUSTFLAGS" => &["-D warnings", "-Zsanitizer=address"],
+            "RUSTDOCFLAGS" => &["-D warnings"],
+            _ => &[],
+        };
+        let mut rest = value.split_whitespace().collect::<Vec<_>>().join(" ");
+        for flag in allowed {
+            rest = rest.replace(flag, "");
+        }
+        if !rest.trim().is_empty() || allowed.is_empty() {
+            violations.push(format!(
+                "justfile:{line}: {name} is set to `{value}`; only `-D warnings` (and `-Zsanitizer=address` for AddressSanitizer) are allowed"
+            ));
+        }
+    }
+    for file in other_files {
+        for (line, name, _) in flag_assignments(&file.text) {
+            violations.push(format!(
+                "{}:{line}: {name} is set outside the justfile; the recipes own the compiler flags",
+                file.path
+            ));
         }
     }
     violations
@@ -1194,6 +1612,20 @@ fn rule_13_pins(
             if !dockerfile.contains(&format!("--toolchain {channel}")) {
                 violations.push(format!(
                     "docker/Dockerfile does not add rustfmt and clippy to toolchain {channel}"
+                ));
+            }
+        }
+    }
+    let nightly = justfile
+        .lines()
+        .find(|l| l.starts_with("nightly_toolchain :="))
+        .and_then(|l| l.split_once(":=").map(|(_, v)| unquote(v).to_owned()));
+    match nightly {
+        None => violations.push("justfile has no `nightly_toolchain`".to_owned()),
+        Some(nightly) => {
+            if !dockerfile.contains(&format!("toolchain install {nightly} ")) {
+                violations.push(format!(
+                    "docker/Dockerfile does not install toolchain {nightly} (the nightly_toolchain of the justfile)"
                 ));
             }
         }
@@ -1279,6 +1711,22 @@ fn repo_rule_7_ignore_has_the_one_allowed_form() {
 }
 
 #[test]
+fn repo_rule_1_nothing_is_skipped_by_rustfmt() {
+    assert_clean(
+        "rule 1 (rustfmt::skip)",
+        rule_1_rustfmt_skip(&repo_files_with_extension("rs")),
+    );
+}
+
+#[test]
+fn repo_rule_7_no_doc_test_is_ignored() {
+    assert_clean(
+        "rule 7 (doc tests marked ignore)",
+        rule_7_doc_test_ignore(&repo_files_with_extension("rs")),
+    );
+}
+
+#[test]
 fn repo_rule_8_lint_configuration() {
     let paths = repo_paths();
     assert_clean(
@@ -1322,6 +1770,25 @@ fn repo_rule_12_child_variable() {
         "rule 12 (ASYNC_JOURNAL_CHILD)",
         rule_12_child_variable(&repo_files_with_extension("rs")),
     );
+}
+
+#[test]
+fn repo_rule_14_commands() {
+    let mut others = repo_files_with_extension("yml");
+    others.extend(repo_files_with_extension("yaml"));
+    others.extend(
+        repo_paths()
+            .into_iter()
+            .filter(|p| {
+                p.rsplit('/')
+                    .next()
+                    .is_some_and(|n| n.starts_with("Dockerfile"))
+            })
+            .filter_map(|path| read_repo_file(&path).map(|text| SourceFile { path, text })),
+    );
+    let justfile = read_repo_file("justfile").unwrap_or_default();
+    assert!(!justfile.is_empty(), "the justfile is missing");
+    assert_clean("rule 14 (commands)", rule_14_commands(&justfile, &others));
 }
 
 #[test]
@@ -1513,12 +1980,77 @@ fn rule_7_samples() {
     }
     let good = [
         "#[test]\n#[ignore = \"needs the test container; run just test\"]\nfn t() {}\n",
-        "// #[ignore]\nfn t() { let s = \"#[ignore]\"; }\n/// ```ignore\n",
+        "// #[ignore]\nfn t() { let s = \"#[ignore]\"; }\n",
         "#[derive(Debug)]\nstruct Ignored;\n",
     ];
     for sample in good {
         assert_eq!(
             rule_7_ignore(&rs("tests/x.rs", sample)),
+            Vec::<String>::new(),
+            "rejected:\n{sample}"
+        );
+    }
+}
+
+#[test]
+fn rule_7_doc_test_samples() {
+    let bad = [
+        "/// ```ignore\n/// x\n/// ```\nfn f() {}\n",
+        "//! ```ignore\n",
+        "    /// ```rust,ignore\n",
+        "/// ```ignore-windows\n",
+        "/// ``` no_run , ignore\n",
+        "/// ~~~ignore\n",
+    ];
+    for sample in bad {
+        assert!(
+            !rule_7_doc_test_ignore(&rs("src/x.rs", sample)).is_empty(),
+            "accepted:\n{sample}"
+        );
+        assert!(!rule_7_doc_test_ignore(&rs("tests/x.rs", sample)).is_empty());
+    }
+    let good = [
+        "/// ```\n/// x\n/// ```\n",
+        "/// ```no_run\n",
+        "/// ```compile_fail\n",
+        "/// ```text\n",
+        "/// This is ignored, as in ```ignore``` in prose.\n",
+        "fn f() { let s = \"/// ```ignore\"; }\n",
+        "// ```ignore\n",
+    ];
+    for sample in good {
+        assert_eq!(
+            rule_7_doc_test_ignore(&rs("src/x.rs", sample)),
+            Vec::<String>::new(),
+            "rejected:\n{sample}"
+        );
+    }
+}
+
+#[test]
+fn rule_1_rustfmt_skip_samples() {
+    let bad = [
+        "#[rustfmt::skip]\nfn f() {}\n",
+        "#![rustfmt::skip]\n",
+        "#[cfg_attr(rustfmt, rustfmt_skip)]\nfn f() {}\n",
+        "#[cfg_attr(rustfmt, rustfmt::skip)]\nfn f() {}\n",
+        "#[cfg(not(rustfmt))]\nfn f() {}\n",
+    ];
+    for sample in bad {
+        assert!(
+            !rule_1_rustfmt_skip(&rs("src/x.rs", sample)).is_empty(),
+            "accepted:\n{sample}"
+        );
+        assert!(!rule_1_rustfmt_skip(&rs("tests/ui/x.rs", sample)).is_empty());
+    }
+    let good = [
+        "// #[rustfmt::skip]\nfn f() {}\n",
+        "fn f() { let s = \"#[rustfmt::skip]\"; }\n",
+        "/// Formatted by rustfmt.\n#[derive(Debug)]\nstruct S;\n",
+    ];
+    for sample in good {
+        assert_eq!(
+            rule_1_rustfmt_skip(&rs("src/x.rs", sample)),
             Vec::<String>::new(),
             "rejected:\n{sample}"
         );
@@ -1796,16 +2328,69 @@ fn rule_9_rejects_broken_workflows() {
     }
 }
 
+/// `GOOD_CI` with every job that `CI_JOBS` requires, and the `concurrency` setting.
+fn complete_ci() -> String {
+    let extra_jobs = ["test", "verify", "workflows"]
+        .iter()
+        .map(|job| {
+            let run = match *job {
+                "test" => "just test 255",
+                "verify" => "just verify",
+                _ => "just ci-lint",
+            };
+            let strategy = if *job == "test" {
+                "    strategy:\n      fail-fast: false\n      matrix:\n        image: [\"245\", \"255\", latest]\n"
+            } else {
+                ""
+            };
+            format!(
+                "  {job}:\n    runs-on: ubuntu-24.04\n    timeout-minutes: 30\n{strategy}    steps:\n      - run: {run}\n"
+            )
+        })
+        .collect::<String>();
+    GOOD_CI
+        .replace("  ci-ok:\n", &format!("{extra_jobs}  ci-ok:\n"))
+        .replace(
+            "needs: [standards, msrv]",
+            "needs: [standards, msrv, test, verify, workflows]",
+        )
+        .replace(
+            "jobs:\n",
+            "concurrency:\n  cancel-in-progress: ${{ github.event_name == 'pull_request' }}\njobs:\n",
+        )
+}
+
 #[test]
 fn rule_9_needs_both_workflow_files() {
-    let only_ci = vec![source(".github/workflows/ci.yml", GOOD_CI)];
+    let ci = complete_ci();
+    let only_ci = vec![source(".github/workflows/ci.yml", &ci)];
     assert!(!rule_9_workflows(&only_ci).is_empty());
     let nightly = "name: nightly\non:\n  schedule:\n    - cron: '0 3 * * *'\npermissions:\n  contents: read\njobs:\n  latest-deps:\n    timeout-minutes: 60\n    steps:\n      - run: just test-latest-deps\n";
     let both = vec![
-        source(".github/workflows/ci.yml", GOOD_CI),
+        source(".github/workflows/ci.yml", &ci),
         source(".github/workflows/nightly.yml", nightly),
     ];
     assert_eq!(rule_9_workflows(&both), Vec::<String>::new());
+    // A job that is gone, or that runs another recipe, is found even when `ci-ok` still
+    // needs every job that is left.
+    let without_verify = ci
+        .replace(
+            "  verify:\n    runs-on: ubuntu-24.04\n    timeout-minutes: 30\n    steps:\n      - run: just verify\n",
+            "",
+        )
+        .replace("test, verify, workflows", "test, workflows");
+    assert!(!without_verify.contains("just verify"));
+    let files = vec![
+        source(".github/workflows/ci.yml", &without_verify),
+        source(".github/workflows/nightly.yml", nightly),
+    ];
+    assert!(!rule_9_workflows(&files).is_empty());
+    let other_recipe = nightly.replace("just test-latest-deps", "just fmt");
+    let files = vec![
+        source(".github/workflows/ci.yml", &ci),
+        source(".github/workflows/nightly.yml", &other_recipe),
+    ];
+    assert!(!rule_9_workflows(&files).is_empty());
 }
 
 #[test]
@@ -1858,8 +2443,8 @@ fn rule_12_samples() {
 #[test]
 fn rule_13_samples() {
     let toolchain = "[toolchain]\nchannel = \"1.100.1\"\n";
-    let dockerfile = "FROM rust:1.100.1-slim AS toolchain\nRUN rustup component add rustfmt clippy --toolchain 1.100.1 \\\n && rustup toolchain install 1.74.1 --profile minimal\n";
-    let justfile = "msrv_toolchain := \"1.74.1\"\n";
+    let dockerfile = "FROM rust:1.100.1-slim AS toolchain\nRUN rustup component add rustfmt clippy --toolchain 1.100.1 \\\n && rustup toolchain install 1.74.1 --profile minimal \\\n && rustup toolchain install nightly-2026-12-07 --profile minimal\n";
+    let justfile = "msrv_toolchain := \"1.74.1\"\nnightly_toolchain := \"nightly-2026-12-07\"\n";
     let cargo = "[package]\nrust-version = \"1.74\"\n";
     let lock = "version = 3\n";
     let rule = |t, d, j, c, l| rule_13_pins(Some(t), Some(d), Some(j), Some(c), l);
@@ -1882,6 +2467,16 @@ fn rule_13_samples() {
     .is_empty());
     let wrong_msrv_image = dockerfile.replace("install 1.74.1", "install 1.74.0");
     assert!(!rule(toolchain, &wrong_msrv_image, justfile, cargo, Some(lock)).is_empty());
+    let wrong_nightly_image = dockerfile.replace("nightly-2026-12-07", "nightly-2026-12-06");
+    assert!(!rule(toolchain, &wrong_nightly_image, justfile, cargo, Some(lock)).is_empty());
+    assert!(!rule(
+        toolchain,
+        dockerfile,
+        "msrv_toolchain := \"1.74.1\"\n",
+        cargo,
+        Some(lock)
+    )
+    .is_empty());
     assert!(!rule(toolchain, dockerfile, justfile, cargo, None).is_empty());
     assert!(!rule(
         toolchain,
@@ -1891,6 +2486,266 @@ fn rule_13_samples() {
         Some("version = 4\n")
     )
     .is_empty());
+}
+
+const GOOD_JUSTFILE: &str = r#"
+msrv_toolchain := "1.74.1"
+
+# Check it.
+check version="255":
+    just _docker "{{ version }}" ro _check
+
+_check:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export RUSTFLAGS="-D warnings" RUSTDOCFLAGS="-D warnings"
+    cargo fmt --all --check
+    cargo build --locked --all-targets
+    cargo doc --locked --no-deps
+    cargo clippy --locked --all-targets -- -D warnings
+    # cargo build is not run here
+
+_msrv:
+    export RUSTFLAGS="-D warnings" CARGO_TARGET_DIR=/target/msrv
+    cargo +{{ msrv_toolchain }} --version
+    cargo +{{ msrv_toolchain }} check --locked --all-targets
+
+_continued:
+    export RUSTFLAGS="-D warnings"
+    cargo test \
+        --locked
+
+_asan:
+    RUSTFLAGS="-D warnings -Zsanitizer=address" cargo +nightly test --locked --target x
+
+_lock:
+    rm -f Cargo.lock
+    cargo generate-lockfile
+
+_test-latest-deps:
+    export RUSTFLAGS="-D warnings" RUSTDOCFLAGS="-D warnings"
+    cargo test --all-targets
+"#;
+
+#[test]
+fn rule_14_accepts_a_good_justfile() {
+    assert_eq!(rule_14_commands(GOOD_JUSTFILE, &[]), Vec::<String>::new());
+    let recipes = justfile_recipes(GOOD_JUSTFILE);
+    let names: Vec<&str> = recipes.iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "check",
+            "_check",
+            "_msrv",
+            "_continued",
+            "_asan",
+            "_lock",
+            "_test-latest-deps"
+        ]
+    );
+}
+
+#[test]
+fn rule_14_rejects_broken_justfiles() {
+    let broken: Vec<(&str, String)> = vec![
+        (
+            "build without --locked",
+            GOOD_JUSTFILE.replace("cargo build --locked", "cargo build"),
+        ),
+        (
+            "check on a toolchain without --locked",
+            GOOD_JUSTFILE.replace("check --locked --all-targets", "check --all-targets"),
+        ),
+        (
+            "continued line without --locked",
+            GOOD_JUSTFILE.replace(
+                "cargo test \\\n        --locked",
+                "cargo test \\\n        --all-targets",
+            ),
+        ),
+        (
+            "doc without --locked",
+            GOOD_JUSTFILE.replace("cargo doc --locked", "cargo doc"),
+        ),
+        (
+            "generate-lockfile outside the resolving recipes",
+            GOOD_JUSTFILE.replace(
+                "    cargo clippy --locked",
+                "    cargo generate-lockfile\n    cargo clippy --locked",
+            ),
+        ),
+        (
+            "no RUSTFLAGS in a recipe that builds",
+            GOOD_JUSTFILE.replacen(
+                "    export RUSTFLAGS=\"-D warnings\" RUSTDOCFLAGS=\"-D warnings\"\n    cargo fmt",
+                "    cargo fmt",
+                1,
+            ),
+        ),
+        (
+            "no RUSTDOCFLAGS in a recipe that documents",
+            GOOD_JUSTFILE.replacen(
+                " RUSTDOCFLAGS=\"-D warnings\"\n    cargo fmt",
+                "\n    cargo fmt",
+                1,
+            ),
+        ),
+        (
+            "RUSTFLAGS allows warnings",
+            GOOD_JUSTFILE.replacen("RUSTFLAGS=\"-D warnings\"", "RUSTFLAGS=\"-A warnings\"", 1),
+        ),
+        (
+            "RUSTFLAGS with an extra flag",
+            GOOD_JUSTFILE.replace(
+                "RUSTFLAGS=\"-D warnings -Zsanitizer=address\"",
+                "RUSTFLAGS=\"-D warnings -A dead_code\"",
+            ),
+        ),
+        (
+            "a prefixed RUSTFLAGS variable",
+            GOOD_JUSTFILE.replace(
+                "    cargo fmt --all --check",
+                "    export CARGO_BUILD_RUSTFLAGS=\"-D warnings\"\n    cargo fmt --all --check",
+            ),
+        ),
+        (
+            "RUSTFLAGS without a value",
+            GOOD_JUSTFILE.replace(
+                "    cargo fmt --all --check",
+                "    unset RUSTFLAGS\n    cargo fmt --all --check",
+            ),
+        ),
+        (
+            "clippy lint switched off",
+            GOOD_JUSTFILE.replace("-- -D warnings", "-- -D warnings -A clippy::unwrap_used"),
+        ),
+        (
+            "clippy lint switched to warn",
+            GOOD_JUSTFILE.replace("-- -D warnings", "-- -D warnings -Wclippy::all"),
+        ),
+        (
+            "cap-lints",
+            GOOD_JUSTFILE.replace(
+                "cargo build --locked",
+                "cargo build --locked --cap-lints allow",
+            ),
+        ),
+        (
+            "clippy without -D warnings",
+            GOOD_JUSTFILE.replace(
+                "cargo clippy --locked --all-targets -- -D warnings",
+                "cargo clippy --locked --all-targets",
+            ),
+        ),
+        (
+            "clippy without --all-targets",
+            GOOD_JUSTFILE.replace(
+                "cargo clippy --locked --all-targets",
+                "cargo clippy --locked",
+            ),
+        ),
+    ];
+    for (what, text) in broken {
+        assert!(
+            !rule_14_commands(&text, &[]).is_empty(),
+            "accepted ({what}):\n{text}"
+        );
+    }
+}
+
+#[test]
+fn rule_14_keeps_compiler_flags_out_of_ci_and_the_images() {
+    for (path, text) in [
+        (
+            ".github/workflows/ci.yml",
+            "jobs:\n  a:\n    env:\n      RUSTFLAGS: -A warnings\n",
+        ),
+        (
+            ".github/workflows/ci.yml",
+            "      - run: just msrv\n        env:\n          RUSTDOCFLAGS: \"\"\n",
+        ),
+        ("docker/Dockerfile", "ENV RUSTFLAGS=\"-D warnings\"\n"),
+    ] {
+        assert!(
+            !rule_14_commands(GOOD_JUSTFILE, &[source(path, text)]).is_empty(),
+            "accepted {path}: {text}"
+        );
+    }
+    let fine = source(
+        "docker/Dockerfile",
+        "# RUSTFLAGS is set by the justfile\nRUN echo ok\n",
+    );
+    assert!(rule_14_commands(GOOD_JUSTFILE, &[fine]).is_empty());
+}
+
+const MINIMAL_CI: &str = r#"
+jobs:
+  standards:
+    steps:
+      - run: just check 255
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ["245", "255", latest]
+    steps:
+      - run: just test ${{ matrix.image }}
+  ci-ok:
+    steps:
+      - run: |
+          just ci-ok "$NEEDS"
+concurrency:
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+"#;
+
+#[test]
+fn rule_9_required_jobs_samples() {
+    let required = [
+        ("standards", "just check 255"),
+        ("test", "just test "),
+        ("ci-ok", "just ci-ok "),
+    ];
+    assert_eq!(
+        rule_9_required_jobs("ci.yml", MINIMAL_CI, &required, true),
+        Vec::<String>::new()
+    );
+    let broken: Vec<(&str, String)> = vec![
+        (
+            "a job is missing",
+            MINIMAL_CI.replace("  standards:", "  other:"),
+        ),
+        (
+            "a job runs another recipe",
+            MINIMAL_CI.replace("just check 255", "just check 245"),
+        ),
+        ("an image is missing", MINIMAL_CI.replace("\"245\", ", "")),
+        (
+            "fail-fast is not off",
+            MINIMAL_CI.replace("fail-fast: false", "fail-fast: true"),
+        ),
+        (
+            "main runs are cancelled",
+            MINIMAL_CI.replace(" == 'pull_request'", ""),
+        ),
+        (
+            "no concurrency",
+            MINIMAL_CI.replace(
+                "concurrency:\n  cancel-in-progress: ${{ github.event_name == 'pull_request' }}\n",
+                "",
+            ),
+        ),
+    ];
+    for (what, text) in broken {
+        assert!(
+            !rule_9_required_jobs("ci.yml", &text, &required, true).is_empty(),
+            "accepted ({what}):\n{text}"
+        );
+    }
+    // The shape of a nightly workflow: no concurrency, and no `test` job.
+    let nightly = "jobs:\n  latest-deps:\n    steps:\n      - run: just test-latest-deps\n";
+    assert!(rule_9_required_jobs("nightly.yml", nightly, &NIGHTLY_JOBS, false).is_empty());
+    assert!(!rule_9_required_jobs("nightly.yml", "jobs:\n  x:\n", &NIGHTLY_JOBS, false).is_empty());
 }
 
 #[test]
