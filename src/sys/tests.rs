@@ -199,16 +199,26 @@ fn monotonic_now_moves_forward_and_matches_the_clock() {
     let second = monotonic_now_usec().unwrap();
     assert!(first > 0);
     assert!(second >= first + 20_000, "{first} then {second}");
-    // The same clock as the uptime in /proc, to within a second.
-    let uptime: f64 = std::fs::read_to_string("/proc/uptime")
-        .unwrap()
-        .split_whitespace()
-        .next()
-        .unwrap()
-        .parse()
-        .unwrap();
-    let difference = (second as f64 / 1e6 - uptime).abs();
-    assert!(difference < 1.0, "monotonic {second} us, uptime {uptime} s");
+    // The same clock as CLOCK_MONOTONIC: a reading taken between two direct readings of
+    // that clock lies between them. (Not /proc/uptime: that is CLOCK_BOOTTIME, which
+    // drifts away from CLOCK_MONOTONIC whenever the machine or its VM suspends.)
+    let clock_usec = || {
+        let mut now = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `now` is a valid, writable `timespec`.
+        let ret = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) };
+        assert_eq!(ret, 0);
+        u64::try_from(now.tv_sec).unwrap() * 1_000_000 + u64::try_from(now.tv_nsec).unwrap() / 1_000
+    };
+    let before = clock_usec();
+    let reading = monotonic_now_usec().unwrap();
+    let after = clock_usec();
+    assert!(
+        before <= reading && reading <= after,
+        "{before} <= {reading} <= {after}"
+    );
 }
 
 #[test]
