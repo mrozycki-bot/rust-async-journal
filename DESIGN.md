@@ -2,7 +2,7 @@
 
 An async Rust library for reading the systemd journal on Linux, built on libsystemd's `sd-journal` API.
 
-Status: design agreed, not implemented yet. Section 6 records libsystemd behaviour verified on systemd 245, 255 and 261 in Docker containers (checks in [`verification/`](verification/), run with `just verify`).
+Status: implemented (phases 0 to 5 of [PLAN.md](PLAN.md)); the checks that need GitHub are still to be done by the owner (for-owner-review.md). Section 6 records libsystemd behaviour verified on systemd 245, 255 and 261 in Docker containers (checks in [`verification/`](verification/), run with `just verify`).
 
 ## 1. Requirements
 
@@ -374,7 +374,7 @@ Tokio's own I/O types solve this with a per-task budget. The stream will take pa
 - A journal file that is truncated *while* it is being read raises SIGBUS on systemd 245 and 261 (6.14). libsystemd's reader does not handle that, and neither can this library. Files already truncated when opened are handled: they return no entries, without an error.
 
 ### 4.7 Permissions (documentation)
-The crate documentation will state: the library does not check or obtain journal access. `open_system` reads only the system journal files (`SD_JOURNAL_SYSTEM`). Verified on 245, 255 and 261 (6.10):
+The crate documentation states: the library does not check or obtain journal access. `open_system` reads only the system journal files (`SD_JOURNAL_SYSTEM`). Verified on 245, 255 and 261 (6.10):
 - Without root or membership in the `systemd-journal` (or `adm`) group, `open_system` still succeeds, with no error, but returns **no entries at all**, not even the calling user's own: those are in the user's own journal file, which `SD_JOURNAL_SYSTEM` leaves out.
 - With the `systemd-journal` group, it returns the system journal's entries, but still not entries from per-user journal files.
 
@@ -567,7 +567,7 @@ Consequence: `follow()` re-seeks once after a wake-up that finds nothing, on str
 ### 6.20 A damaged header can crash 245 (found by the fuzz run)
 With the 8 bytes at file offset 112 (`data_hash_table_size` in the header) set to `0xFF…FF` (or `0xFF…F0`), systemd **245** dies with SIGSEGV in the first `sd_journal_next` after a match was added (`sd_journal_add_match`): it reads a wild address. Without a match the same file reads all its entries. 255 and 261 do not crash (they return no entries with the match). Values with the top bit clear (0, 4096, `0x100000000`, `0x7FFFFFFFFFFFFFFF`) do not crash 245, and the other hash-table fields (offsets 104, 120, 128) do not either. Valgrind 3.15 on 245 reports an invalid read of size 8 inside libsystemd. The source of 245 was not read; the dependence on the top bit suggests a hash-table slot computed from `data_hash_table_size` without a check against the file, but that is a guess. The library never parses the file, so it cannot guard against this, exactly as with the SIGBUS of 6.14.
 
-Handling: `a_data_hash_table_size_of_u64_max_does_not_crash_libsystemd` (`tests/corrupt.rs`) is the dedicated reproducer. The owner approved one `KNOWN_LIBSYSTEMD_CRASHES` entry for it, for systemd 245 and signal 11 only (also in the approved list of `tests/standards.rs`), so on 255 and later a crash in that test still fails. The fuzz generator never touches bytes 112 to 119 (about 0.3 % of the seeds crashed 245 before that). With this exclusion 20 000 cases on 245 gave no crash, panic or timeout. The crate documentation gets a sentence about it in phase 5.
+Handling: `a_data_hash_table_size_of_u64_max_does_not_crash_libsystemd` (`tests/corrupt.rs`) is the dedicated reproducer. The owner approved one `KNOWN_LIBSYSTEMD_CRASHES` entry for it, for systemd 245 and signal 11 only (also in the approved list of `tests/standards.rs`), so on 255 and later a crash in that test still fails. The fuzz generator never touches bytes 112 to 119 (about 0.3 % of the seeds crashed 245 before that). With this exclusion 20 000 cases on 245 gave no crash, panic or timeout. The crate documentation says so (the "Limits of libsystemd" section of the crate docs, and the `Journal` docs).
 
 ## 7. Testing
 - Development host is macOS; the crate is Linux-only (`#[cfg(target_os = "linux")]`). Tests run in Linux containers and in Linux CI, on systemd 245, 255 and the newest Ubuntu release (PLAN.md section 3).

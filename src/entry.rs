@@ -96,8 +96,9 @@ impl<'j> EntryRef<'j> {
 
     /// The first value of the field, or `None` if the entry has no such field.
     ///
-    /// Takes `&mut self`: only one field borrow can exist at a time. A compressed value
-    /// longer than libsystemd's data threshold (64 KiB) may come back cut short;
+    /// Takes `&mut self`: only one field borrow can exist at a time. On some systemd
+    /// versions a compressed value longer than libsystemd's data threshold (64 KiB) comes
+    /// back cut short, without an error (in practice systemd 245 reading XZ);
     /// [`FieldRef::may_be_truncated`] says whether that is possible, and
     /// [`field_whole`](Self::field_whole) reads the value whole.
     pub fn field(&mut self, name: FieldName<'_>) -> Result<Option<FieldRef<'_>>> {

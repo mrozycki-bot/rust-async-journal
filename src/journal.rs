@@ -144,10 +144,18 @@ pub(crate) struct Started {
 /// # Damaged files
 ///
 /// libsystemd hides some damage completely: a damaged entry is skipped, and with a filter
-/// active libsystemd may stop reading a damaged file early, without any error. The library
-/// cannot report what libsystemd does not report. A journal file that is truncated *while*
-/// it is being read can kill the process with `SIGBUS` on some systemd versions; files that
-/// were already truncated when opened return no entries.
+/// active libsystemd may stop reading a damaged file early, without any error. A damaged
+/// field is an error from `field()` and `for_each_field()` on systemd 245, and looks like a
+/// missing field on later versions. The library cannot report what libsystemd does not
+/// report.
+///
+/// Two kinds of damage can kill the process, because they crash libsystemd itself, which
+/// this library cannot prevent. A journal file that is truncated *while* it is being read
+/// can raise `SIGBUS` (observed on systemd 245 and 261; on 255 the reader finds no more
+/// entries). On systemd 245, a file whose header field `data_hash_table_size` is damaged to
+/// `u64::MAX` gives `SIGSEGV` once a filter is used (255 and later do not crash). Files that
+/// were already truncated when opened return no entries, without a crash. The crate
+/// documentation has the details.
 pub struct Journal {
     raw: RawJournal,
     /// Every match added with `add_filter`, each `NAME=value`, in order: a monotonic seek
@@ -204,7 +212,14 @@ impl Journal {
     /// subfolders, but not in namespace subfolders (`<machine-id>.<namespace>/`). To read a
     /// backed-up namespace, pass the namespace folder itself. A folder without journal
     /// files, or with only damaged ones, opens and returns no entries. A path that does not
-    /// exist, is not a folder or cannot be read is an error.
+    /// exist, is not a folder or cannot be read is an error:
+    ///
+    /// ```
+    /// use async_journal::Journal;
+    ///
+    /// let error = Journal::open_directory("/this/folder/does/not/exist").unwrap_err();
+    /// assert_eq!(error.errno(), Some(2)); // ENOENT
+    /// ```
     ///
     /// # Example
     ///
@@ -379,6 +394,31 @@ impl Journal {
     /// to wait it yields `Err(`[`Error::InvalidArgument`]`)`, and ends after the second one.
     /// A runtime that was built without `enable_io()` or `enable_time()` cannot be detected
     /// without panicking inside Tokio, so that requirement can only be documented here.
+    ///
+    /// This example polls a `follow()` stream of an empty folder with an executor that is not
+    /// Tokio: the first time the stream has to wait it gives the error twice, and then it
+    /// ends, because of the error rule (see "Errors" below).
+    ///
+    /// ```
+    /// use async_journal::{Error, Journal};
+    /// use futures::stream::FusedStream;
+    /// use futures::{executor::block_on, StreamExt};
+    ///
+    /// let dir = tempfile::tempdir().unwrap();
+    /// let mut stream = Journal::open_directory(dir.path())?.follow(|entry| entry.realtime_usec());
+    /// block_on(async {
+    ///     for _ in 0..2 {
+    ///         let item = stream.next().await;
+    ///         assert!(matches!(
+    ///             item,
+    ///             Some(Err(Error::InvalidArgument { what: "runtime", .. }))
+    ///         ));
+    ///     }
+    ///     assert!(stream.next().await.is_none());
+    /// });
+    /// assert!(stream.is_terminated());
+    /// # Ok::<(), Error>(())
+    /// ```
     ///
     /// # File descriptors
     ///

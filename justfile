@@ -84,6 +84,10 @@ fmt:
 ui-update:
     just _docker 255 rw _ui-update
 
+# The release checks (package contents and metadata, the packaged crate builds), in the 255 image. Also part of `just check`.
+package:
+    just _docker 255 ro _package
+
 # Run the fixture, follow and corruption tests under Valgrind in the latest image; the fuzz test gets the given number of seeds.
 valgrind cases="300":
     just _docker latest ro _valgrind "{{ cases }}"
@@ -187,6 +191,28 @@ _check:
     cargo clippy --locked --all-targets -- -D warnings
     echo "== 4 to 12 the repository rules (tests/standards.rs)"
     cargo test --locked --test standards
+    echo "== 13 release: the package (PLAN.md section 6)"
+    just _package
+
+# Inside a container: the release checks. `cargo publish --dry-run` packages the crate, checks
+# that its metadata is complete and builds the packaged copy on its own, with -D warnings; the
+# file list must hold only what a user of the crate needs. Nothing is uploaded. It runs in a
+# copy of the source without .git: with a repository around it, cargo also checks that the
+# working tree is committed, which has no meaning for a mounted copy.
+_package:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export RUSTFLAGS="-D warnings" RUSTDOCFLAGS="-D warnings"
+    work=$(mktemp -d)
+    tar -C /src --exclude=./.git --exclude=./target -cf - . | tar -C "$work" -xf -
+    cd "$work"
+    unexpected=$(cargo package --locked --list | grep -Ev '^(src/|examples/|Cargo\.toml(\.orig)?$|Cargo\.lock$|DESIGN\.md$)' || true)
+    if [ -n "$unexpected" ]; then
+        echo "the package holds files that a user of the crate does not need:" >&2
+        echo "$unexpected" >&2
+        exit 1
+    fi
+    cargo publish --dry-run --locked
 
 # Inside a container: the tests that need the test container, N times in a row.
 _repeat n:

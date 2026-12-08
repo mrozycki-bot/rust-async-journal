@@ -1,6 +1,6 @@
 # async-journal — implementation plan
 
-This plan implements [DESIGN.md](DESIGN.md). All code written under it follows the code quality standards in [CONTRIBUTING.md](CONTRIBUTING.md): default rustfmt formatting, no compiler warnings, no clippy warnings (any `allow` has a comment explaining it), `unsafe` only in the bindings module `src/sys/` (and in tests where needed, explained each time), and every test passing, with no test disabled or removed without the project owner's permission. It is split into phases. **Status: phase 0 is done** (results in DESIGN.md section 6; the two decisions it raised are made: A12 and A13). Each phase has an exit criterion, and no phase starts before the previous one meets it. Testing is planned together with the code, not after it: every phase adds the tests for what it builds.
+This plan implements [DESIGN.md](DESIGN.md). All code written under it follows the code quality standards in [CONTRIBUTING.md](CONTRIBUTING.md): default rustfmt formatting, no compiler warnings, no clippy warnings (any `allow` has a comment explaining it), `unsafe` only in the bindings module `src/sys/` (and in tests where needed, explained each time), and every test passing, with no test disabled or removed without the project owner's permission. It is split into phases. **Status: phases 0 to 5 are done** (results in DESIGN.md section 6; the decisions phase 0 raised are made: A12 and A13), except the exit criteria that need GitHub: `ci-ok` green on a pull request and on `main`, the branch protection, the first nightly runs (for-owner-review.md). Each phase has an exit criterion, and no phase starts before the previous one meets it. Testing is planned together with the code, not after it: every phase adds the tests for what it builds.
 
 ## 0. What planning found in the design
 
@@ -201,6 +201,7 @@ Every automated check runs through a `just` recipe; there are no standalone shel
 | `just fmt` | host | `cargo fmt --all` and `rustfmt --edition 2021 tests/ui/*.rs`. |
 | `just valgrind [cases]` | host | 3.8: the fixture, `follow()` and corruption tests under Valgrind in the `latest` image; the corruption fuzz test with the given number of seeds (default 300). |
 | `just fd-trace` | host | Runs only `tests/fd_trace.rs` (5.16), in the 255 image. A shortcut while working: `just test` runs it on every image. |
+| `just package` | host | The release checks (phase 5), in the 255 image: `cargo publish --dry-run` in a copy of the source (metadata complete, the packaged crate builds with `-D warnings`), and the package may hold only `src/`, `examples/`, `Cargo.toml`, `Cargo.lock` and `DESIGN.md`. Nothing is uploaded. It is also step 13 of `just check`, so CI runs it in the `standards` job and in every `test` job. |
 | `just asan` | host | Fixture and corruption tests with `RUSTFLAGS=-Zsanitizer=address` on the pinned nightly toolchain, in the 255 image (3.6). |
 | `just test-latest-deps` | host | Resolves the newest compatible dependencies, then builds with `-D warnings` and runs the tests in the 255 image (3.6, nightly). |
 | `just ci-lint` | host | `actionlint` (pinned Docker image) over `.github/workflows/` (3.6). |
@@ -468,6 +469,9 @@ Memory tools do not see a misused file descriptor (an fd closed while still in e
 - libsystemd's inotify fd is closed exactly once, by `sd_journal_close` (A9 makes the order between this and dropping the watch irrelevant, so the test does not check it);
 - every fd the crate opened is closed by the time the child exits.
 
+### 5.17 `tests/examples.rs` (phase 5)
+The programs in `examples/` are run for real: `entries` (an `entries()` read of a directory, with `--unit`, `--priority-at-most`, `--since-usec` and `--all-fields`) over a fixture, and `follow` (a `follow()` stream) over a directory with `--from-start`, then a file moved into the directory; both with bad arguments and a missing folder. `cargo test --all-targets` builds examples only in test mode, so the tests build the programs again with `cargo build --examples` into `<target>/examples-test` and run them. `just check` builds, lints and formats the examples (`cargo build`, `clippy` and `fmt` all use `--all-targets`).
+
 ## 6. Definition of done
 
 - All unit, integration, compile-fail and doc tests pass on all three images, in CI on x86_64 and locally on aarch64, and no test was disabled, skipped, removed or weakened without the project owner's permission.
@@ -478,4 +482,4 @@ Memory tools do not see a misused file descriptor (an fd closed while still in e
 - `just asan` clean; `just valgrind` clean (no invalid accesses and no definite leaks; no fds left open, if V5 showed Valgrind can fail on that, otherwise 5.13 and 5.16 cover it); 5.16 passes on every image.
 - Clippy with the lints from 2.3 is clean; no `unwrap`, `expect`, unchecked indexing or unchecked arithmetic in library code; the only `allow(clippy::panic)` is on `__private::new_static`.
 - DESIGN.md updated with section 0 of this plan and with the Phase 0 results.
-- Crate docs cover: permissions (4.7, corrected), the runtime requirements (Tokio IO and time drivers for `follow()`, none for `entries()`), cursor seek semantics, large values and `field_whole()` (D15, A11), the error rule (A10), multiple `add_filter` calls (B3), what libsystemd hides on corrupted data (6.4), SIGBUS on files truncated while open (B5), the SIGSEGV of systemd 245 on a damaged `data_hash_table_size` (DESIGN.md 6.20; still to do), one inotify instance per `Journal` (B6), and the `libsystemd-dev` build requirement.
+- Crate docs cover: permissions (4.7, corrected), the runtime requirements (Tokio IO and time drivers for `follow()`, none for `entries()`), cursor seek semantics, large values and `field_whole()` (D15, A11), the error rule (A10), multiple `add_filter` calls (B3), what libsystemd hides on corrupted data (6.4), SIGBUS on files truncated while open (B5), the SIGSEGV of systemd 245 on a damaged `data_hash_table_size` (DESIGN.md 6.20), one inotify instance per `Journal` (B6), and the `libsystemd-dev` build requirement.
