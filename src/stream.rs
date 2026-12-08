@@ -353,16 +353,18 @@ mod tests {
         assert_eq!(computed, 1);
     }
 
+    fn assert_send<T: Send>() {}
+
+    fn assert_unpin<T: Unpin>() {}
+
     #[test]
     fn entries_is_send_when_the_closure_is_and_always_unpin() {
-        struct NotUnpin {
-            _pinned: PhantomPinned,
-        }
-        type Closure = fn(&mut EntryRef<'_>) -> Result<u8>;
-        static_assertions::assert_impl_all!(Entries<Closure>: Send, Unpin);
-        static_assertions::assert_impl_all!(Entries<NotUnpin>: Unpin);
+        assert_send::<Entries<fn(&mut EntryRef<'_>) -> Result<u8>>>();
+        assert_unpin::<Entries<fn(&mut EntryRef<'_>) -> Result<u8>>>();
+        // Unpin whatever the closure is, even one that is not.
+        assert_unpin::<Entries<PhantomPinned>>();
         static_assertions::assert_not_impl_any!(Entries<std::rc::Rc<u8>>: Send);
-        static_assertions::assert_not_impl_any!(Entries<Closure>: Sync);
+        static_assertions::assert_not_impl_any!(Entries<fn(&mut EntryRef<'_>) -> Result<u8>>: Sync);
     }
 
     #[test]

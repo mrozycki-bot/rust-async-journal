@@ -46,9 +46,12 @@ mod filter;
 mod journal;
 mod seek;
 mod stream;
-// Some of the bindings are used only by the `Follow` stream, which comes in the next phase:
-// the journal watch, `process`, `events`, `timeout_usec` and the monotonic clock. Until
-// then nothing uses them, and the compiler reports them as unused.
+// Part of the bindings is not used by the read path: what the `Follow` stream of phase 3
+// needs (the journal watch, `process`, `events`, `timeout_usec`, the monotonic clock), and
+// the flags and calls that only the tests of the bindings use (`RUNTIME_ONLY`,
+// `CURRENT_USER`, `OS_ROOT`, `set_data_threshold`). The compiler reports those as unused;
+// each is declared once, in one place, and checked against the C header by the tests in
+// `src/sys/tests.rs`.
 #[allow(dead_code, unused_imports)]
 mod sys;
 
