@@ -1,6 +1,13 @@
 //! Reading while journald rotates its files (PLAN.md 5.10). Every test has a journald
 //! namespace of its own (`rot1`, `rot2`, `rot3`), because each one rotates or deletes files,
 //! and tests of one binary run at the same time.
+//!
+//! A stream is never polled while journald is writing: each batch of entries is sent, then
+//! the test waits until journald has written all of it (a fresh reader sees it), and only
+//! then reads it through the `follow()` stream. libsystemd has a race that makes a reader
+//! that looks at a file during the final append of a batch miss that last entry (when a match
+//! is set, as here) until something else is appended to the file; the C program in
+//! for-owner-review.md, note 60, shows it without this crate.
 
 #[macro_use]
 mod common;
@@ -9,10 +16,9 @@ use std::time::Duration;
 
 use async_journal::{Journal, Namespace};
 use common::{
-    archived_files, is_pending, message_of, rotate, take_long, wait_until_written,
-    with_long_timeout, LiveWriter,
+    archived_files, is_pending, message_of, rotate, take_long, wait_until_message_is_written,
+    wait_until_written, with_long_timeout, LiveWriter,
 };
-use futures::StreamExt;
 
 fn journal_of(namespace: &str, writer: &LiveWriter) -> Journal {
     let mut journal = Journal::open_system(Namespace::Named(namespace.to_owned())).unwrap();
@@ -31,37 +37,48 @@ async fn rotate_in_background(namespace: &'static str) {
         .unwrap();
 }
 
+/// Sends the entries `<tag>-<i>` for the `i` in `range`.
+fn send(writer: &LiveWriter, tag: &str, range: std::ops::Range<u32>) {
+    for i in range {
+        writer.send_message(&format!("{tag}-{i}"));
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs the test container; run just test"]
 async fn follow_reads_every_entry_in_order_through_twenty_rotations() {
-    const COUNT: u32 = 2_000;
+    const BATCH: u32 = 100;
+    const BATCHES: u32 = 20;
     let writer = LiveWriter::new(Some("rot1"));
-    let mut stream = journal_of("rot1", &writer).follow(message_of);
-    let reader = tokio::spawn(async move {
-        let read = take_long(&mut stream, COUNT as usize).await;
-        // Nothing more follows: no entry twice.
-        let more = is_pending(&mut stream, Duration::from_millis(300)).await;
-        (read, more)
-    });
+    let open = || journal_of("rot1", &writer);
+    let mut stream = open().follow(message_of);
 
     let archived_before = archived_files("rot1");
-    for i in 0..COUNT {
-        writer.send_message(&format!("rot-{i}"));
-        if i % 100 == 99 {
-            rotate_in_background("rot1").await;
-        }
+    let mut read = Vec::new();
+    for batch in 0..BATCHES {
+        send(&writer, "rot", batch * BATCH..(batch + 1) * BATCH);
+        wait_until_written(open, ((batch + 1) * BATCH) as usize).await;
+        read.extend(take_long(&mut stream, BATCH as usize).await);
+        rotate_in_background("rot1").await;
     }
-    let (read, nothing_more) = reader.await.unwrap();
-    assert_eq!(read, numbered("rot", 0..COUNT));
-    assert!(nothing_more, "an entry arrived after the last one");
+    assert_eq!(read, numbered("rot", 0..BATCH * BATCHES));
+    // Nothing more follows: no entry twice.
+    assert!(is_pending(&mut stream, Duration::from_millis(300)).await);
 
-    // The premise: every one of the 20 rotations made a new archived file (`rotate` waits
-    // for it), and the entries were read across all of them.
-    let created = archived_files("rot1")
-        .iter()
+    // The premise: the 20 rotations made at least 20 new archived files (`rotate` waits for
+    // each one), so the stream crossed that many files. Not exactly 20: journald also
+    // rotates by itself when the clock jumps backwards ("Time jumped backwards, rotating." in
+    // its log), which the virtual machine under Docker does now and then (found with a
+    // debug-level journald log; for-owner-review.md, note 62). Such a rotation is one more
+    // file for the stream to cross, and changes nothing else.
+    let created: Vec<_> = archived_files("rot1")
+        .into_iter()
         .filter(|file| !archived_before.contains(file))
-        .count();
-    assert_eq!(created, 20, "archived files created by the rotations");
+        .collect();
+    assert!(
+        created.len() >= 20,
+        "archived files created by the rotations: {created:#?}"
+    );
 }
 
 #[tokio::test]
@@ -74,9 +91,7 @@ async fn entries_from_the_head_come_from_the_archived_and_the_active_files() {
     // before the rotation that archives it, so the entries are spread over three archived
     // files and the active one.
     for batch in 0..4 {
-        for i in 0..BATCH {
-            writer.send_message(&format!("spread-{}", batch * BATCH + i));
-        }
+        send(&writer, "spread", batch * BATCH..(batch + 1) * BATCH);
         wait_until_written(open, ((batch + 1) * BATCH) as usize).await;
         if batch < 3 {
             with_long_timeout(rotate_in_background("rot2")).await;
@@ -91,29 +106,28 @@ async fn entries_from_the_head_come_from_the_archived_and_the_active_files() {
 async fn deleting_archived_files_while_following_does_not_stop_the_stream() {
     const BATCH: u32 = 20;
     let writer = LiveWriter::new(Some("rot3"));
-    let mut stream = journal_of("rot3", &writer).follow(message_of);
+    let open = || journal_of("rot3", &writer);
+    let mut stream = open().follow(message_of);
+    let last = |tag: &str| format!("{tag}-{}", BATCH - 1);
 
     // The entries of the archived files that are read before the files are deleted.
-    for i in 0..BATCH {
-        writer.send_message(&format!("before-{i}"));
-    }
+    send(&writer, "before", 0..BATCH);
+    wait_until_message_is_written(open, &last("before")).await;
     assert_eq!(
         take_long(&mut stream, BATCH as usize).await,
         numbered("before", 0..BATCH)
     );
     rotate_in_background("rot3").await;
-    for i in 0..BATCH {
-        writer.send_message(&format!("archived-{i}"));
-    }
+    send(&writer, "archived", 0..BATCH);
+    wait_until_message_is_written(open, &last("archived")).await;
     assert_eq!(
         take_long(&mut stream, BATCH as usize).await,
         numbered("archived", 0..BATCH)
     );
     delete_archived_files();
     // Entries written afterwards still arrive, in order, once each.
-    for i in 0..BATCH {
-        writer.send_message(&format!("after-{i}"));
-    }
+    send(&writer, "after", 0..BATCH);
+    wait_until_message_is_written(open, &last("after")).await;
     assert_eq!(
         take_long(&mut stream, BATCH as usize).await,
         numbered("after", 0..BATCH)
@@ -121,19 +135,18 @@ async fn deleting_archived_files_while_following_does_not_stop_the_stream() {
 
     // Deleted before the stream has read what is in them: what was in the deleted files may
     // be lost (libsystemd learns of the deletion when the stream next waits), but nothing
-    // else is: no error, no entry twice, nothing out of order, and everything written
-    // afterwards arrives.
-    for i in 0..BATCH {
-        writer.send_message(&format!("lost-{i}"));
-    }
+    // else is: no error, no entry twice or out of order, and everything written afterwards
+    // arrives.
+    send(&writer, "lost", 0..BATCH);
+    wait_until_message_is_written(open, &last("lost")).await;
     rotate_in_background("rot3").await;
     delete_archived_files();
-    for i in 0..BATCH {
-        writer.send_message(&format!("later-{i}"));
-    }
+    send(&writer, "later", 0..BATCH);
+    wait_until_message_is_written(open, &last("later")).await;
     let mut read = Vec::new();
     with_long_timeout(async {
-        while !read.contains(&format!("later-{}", BATCH - 1)) {
+        use futures::StreamExt;
+        while !read.contains(&last("later")) {
             read.push(stream.next().await.expect("the stream ended").unwrap());
         }
     })

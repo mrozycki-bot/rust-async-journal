@@ -480,6 +480,22 @@ pub async fn wait_until_written(open: impl Fn() -> Journal, count: usize) -> Vec
     .await
 }
 
+/// Waits until a journal made by `open` returns an entry whose `MESSAGE` is `message`: journald
+/// has written everything sent before it. Like [`wait_until_written`], for a test that
+/// cannot tell how many entries to expect (some may have been deleted). Fails after 10 s.
+pub async fn wait_until_message_is_written(open: impl Fn() -> Journal, message: &str) {
+    with_timeout(async {
+        while !read_messages(open())
+            .await
+            .iter()
+            .any(|read| read == message)
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+}
+
 /// `true` if `stream` gives no item within `wait`. The `next()` future that did not finish
 /// is dropped, which is cancel-safe: no entry is lost by it.
 pub async fn is_pending<S>(stream: &mut S, wait: Duration) -> bool
