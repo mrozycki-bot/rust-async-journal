@@ -2,6 +2,14 @@
 //! test needs the test container: entries are sent to the container's journald with a
 //! `TEST_ID` of their own, and read back through a filter on that field, so tests that run
 //! at the same time never see each other's entries.
+//!
+//! libsystemd can hold back the last entry of a burst that is read while journald is still
+//! appending it, when a match is set (a `TEST_ID` filter here), until another entry is
+//! appended to the same file (for-owner-review.md, notes 60 and 65). The two tests that read a
+//! burst while it is written therefore close it with one more entry, sent only once journald
+//! has written the whole burst (`close_burst`), and expect that entry as well; the test of
+//! `SeekTo::Tail` polls its stream only after journald has written the burst. The entries of
+//! the burst itself are still asserted exactly, in order.
 
 #[macro_use]
 mod common;
@@ -46,13 +54,24 @@ async fn wait_until_written(writer: &LiveWriter, count: usize) -> Vec<String> {
     .await
 }
 
+/// Closes a burst of `written` entries that is being read while it is written: waits until
+/// journald has written all of them, then sends one more entry, `message`. libsystemd can
+/// hold back the last entry of a burst until something else is appended (see the top of this
+/// file); this entry is that "something", sent when journald is idle, so the reader cannot be
+/// looking at the file while it is being appended.
+async fn close_burst(writer: &LiveWriter, written: usize, message: &str) {
+    wait_until_written(writer, written).await;
+    writer.send_message(message);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs the test container; run just test"]
 async fn five_hundred_entries_arrive_in_order_none_missing_none_twice() {
     let writer = LiveWriter::new(None);
     let mut stream = journal_of(&writer).follow(message_of);
     let reader = tokio::spawn(async move {
-        let read = with_long_timeout(take(&mut stream, 500)).await;
+        // The 500 entries, then the one that closes the burst.
+        let read = with_long_timeout(take(&mut stream, 501)).await;
         // Nothing more follows: no entry twice.
         let more = is_pending(&mut stream, Duration::from_millis(300)).await;
         (read, more)
@@ -63,9 +82,12 @@ async fn five_hundred_entries_arrive_in_order_none_missing_none_twice() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }
+    close_burst(&writer, 500, "live-end").await;
     let (read, nothing_more) = reader.await.unwrap();
-    assert_eq!(read, numbered("live", 0..500));
-    assert!(nothing_more, "an entry arrived after the 500th");
+    let mut expected = numbered("live", 0..500);
+    expected.push("live-end".to_owned());
+    assert_eq!(read, expected);
+    assert!(nothing_more, "an entry arrived after the closing entry");
 }
 
 #[tokio::test]
@@ -88,6 +110,9 @@ async fn tail_then_follow_returns_only_what_is_written_afterwards() {
     for i in 0..5 {
         writer.send_message(&format!("after-{i}"));
     }
+    // The stream is not polled while this test sends and waits, so it reads the burst only
+    // once journald has written all of it (before-0 to before-4 and after-0 to after-4).
+    wait_until_written(&writer, 10).await;
     assert_eq!(take(&mut stream, 5).await, numbered("after", 0..5));
     assert!(is_pending(&mut stream, Duration::from_millis(300)).await);
 }
@@ -172,28 +197,37 @@ async fn dropping_next_while_it_waits_never_loses_an_entry() {
     // and again while entries arrive at random intervals.
     const COUNT: u32 = 60;
     let seed = fastrand::u64(..);
-    let writer = LiveWriter::new(None);
+    let writer = std::sync::Arc::new(LiveWriter::new(None));
     let mut stream = journal_of(&writer).follow(message_of);
-    let sender = tokio::task::spawn_blocking(move || {
-        let mut random = fastrand::Rng::with_seed(seed);
-        for i in 0..COUNT {
-            std::thread::sleep(Duration::from_millis(random.u64(0..15)));
-            writer.send_message(&format!("cancel-{i}"));
-        }
-    });
+    let sender = {
+        let writer = std::sync::Arc::clone(&writer);
+        tokio::task::spawn_blocking(move || {
+            let mut random = fastrand::Rng::with_seed(seed);
+            for i in 0..COUNT {
+                std::thread::sleep(Duration::from_millis(random.u64(0..15)));
+                writer.send_message(&format!("cancel-{i}"));
+            }
+        })
+    };
     let mut read = Vec::new();
     let mut dropped = 0_u32;
-    with_long_timeout(async {
-        while read.len() < COUNT as usize {
+    let reading = async {
+        // The entries, then the one that closes the burst.
+        while read.len() < COUNT as usize + 1 {
             match tokio::time::timeout(Duration::from_millis(5), stream.next()).await {
                 Ok(item) => read.push(item.expect("the stream does not end").unwrap()),
                 Err(_) => dropped += 1,
             }
         }
-    })
-    .await;
-    sender.await.unwrap();
-    assert_eq!(read, numbered("cancel", 0..COUNT), "seed {seed}");
+    };
+    let closing = async {
+        sender.await.unwrap();
+        close_burst(&writer, COUNT as usize, "cancel-end").await;
+    };
+    with_long_timeout(async { tokio::join!(reading, closing) }).await;
+    let mut expected = numbered("cancel", 0..COUNT);
+    expected.push("cancel-end".to_owned());
+    assert_eq!(read, expected, "seed {seed}");
     assert!(dropped > 0, "no `next()` was ever dropped while waiting");
 }
 
