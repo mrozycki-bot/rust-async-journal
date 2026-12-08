@@ -45,6 +45,9 @@ const CASE_TIMEOUT: Duration = Duration::from_secs(30);
 const PASS_ITEM_CAP: usize = 100_000;
 /// How long the child follows the damaged folder, so that `sd_journal_process` runs too.
 const FOLLOW_TIME: Duration = Duration::from_millis(200);
+/// Only the first this many items of a pass are printed (the count goes on), so that a runaway
+/// stream cannot fill the disk or the parent's memory before it reaches `PASS_ITEM_CAP`.
+const PASS_PRINT_CAP: usize = 1_000;
 /// At most this many `Filter::field` passes per child (one per distinct field name).
 const NAME_FILTER_CAP: usize = 16;
 
@@ -163,16 +166,20 @@ where
         if *items > PASS_ITEM_CAP {
             return "cap";
         }
+        let print = *items <= PASS_PRINT_CAP;
         match item {
             Ok(described) => {
-                println!("ITEM\t{pass}\t{}", described.line);
+                if print {
+                    println!("ITEM\t{pass}\t{}", described.line);
+                }
                 for (name, filter) in described.filters {
                     if filters.len() < NAME_FILTER_CAP && !filters.iter().any(|(n, _)| *n == name) {
                         filters.push((name, filter));
                     }
                 }
             }
-            Err(error) => println!("ERR\t{pass}\t{}", err_code(&error)),
+            Err(error) if print => println!("ERR\t{pass}\t{}", err_code(&error)),
+            Err(_) => {}
         }
     }
 }
@@ -533,11 +540,16 @@ fn make_fixture(count: u64) -> Fixture {
     FixtureBuilder::standard("e", count, FIRST_USEC).write(dir.path(), "test.journal");
     let corrupt = Corrupt::from_file(&dir.path().join("test.journal"));
     let journal = Journal::open_directory(dir.path()).expect("open the undamaged fixture");
-    let cursors: Vec<String> =
-        futures::executor::block_on(journal.entries(|entry| entry.cursor()).collect::<Vec<_>>())
-            .into_iter()
-            .map(|cursor| cursor.expect("the cursor of an entry of the undamaged fixture"))
-            .collect();
+    // The first four entries are enough, and a bounded read cannot run away.
+    let cursors: Vec<String> = futures::executor::block_on(
+        journal
+            .entries(|entry| entry.cursor())
+            .take(4)
+            .collect::<Vec<_>>(),
+    )
+    .into_iter()
+    .map(|cursor| cursor.expect("the cursor of an entry of the undamaged fixture"))
+    .collect();
     Fixture {
         live_words: corrupt.live_words(),
         bytes: corrupt.bytes().to_vec(),
@@ -783,6 +795,18 @@ fn header_fields_set_to_zero_and_to_the_maximum_do_not_panic() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The one crash the fuzz run found (for-owner-review.md, note 71): with `data_hash_table_size`
+/// at `u64::MAX`, libsystemd 245 reads a wild address as soon as a match is looked up
+/// (`SIGSEGV`; the child's `unit-b` pass). 255 and later return no entries. This case is the
+/// reproducer, and it fails on 245 until the project owner decides what to do about it; it is
+/// deliberately not in `KNOWN_LIBSYSTEMD_CRASHES`.
+#[test]
+#[ignore = "needs the test container; run just test"]
+fn a_data_hash_table_size_of_u64_max_does_not_crash_libsystemd() {
+    let case = damaged_small(|c| c.set_header_field(HeaderField::DataHashTableSize, u64::MAX));
+    run_and_check("header data_hash_table_size = u64::MAX", &case, |_| {});
 }
 
 /// A folder with the good small fixture as `good.journal` and a second file `name` with

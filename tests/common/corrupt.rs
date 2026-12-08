@@ -19,10 +19,14 @@ pub enum HeaderField {
     ArenaSize,
     TailObjectOffset,
     NObjects,
+    /// `data_hash_table_size`. Not in [`HeaderField::ALL`]: libsystemd 245 crashes when it
+    /// is `u64::MAX` and a match is set, so `tests/corrupt.rs` tests it on its own
+    /// (for-owner-review.md, note 71).
+    DataHashTableSize,
 }
 
 impl HeaderField {
-    /// Every field the corruption tests overwrite.
+    /// The fields PLAN.md 5.6 overwrites, with 0 and with `u64::MAX`.
     pub const ALL: [HeaderField; 5] = [
         HeaderField::Magic,
         HeaderField::HeaderSize,
@@ -40,6 +44,7 @@ impl HeaderField {
             HeaderField::ArenaSize => 96,
             HeaderField::TailObjectOffset => 136,
             HeaderField::NObjects => 144,
+            HeaderField::DataHashTableSize => 112,
         }
     }
 
@@ -50,6 +55,7 @@ impl HeaderField {
             HeaderField::ArenaSize => "arena_size",
             HeaderField::TailObjectOffset => "tail_object_offset",
             HeaderField::NObjects => "n_objects",
+            HeaderField::DataHashTableSize => "data_hash_table_size",
         }
     }
 }

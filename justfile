@@ -240,7 +240,7 @@ _fuzz cases:
     just _start-journald
     export ASYNC_JOURNAL_SYSTEMD_VERSION="$(pkg-config --modversion libsystemd)"
     export RUSTFLAGS="-D warnings"
-    ASYNC_JOURNAL_FUZZ_CASES={{ cases }} cargo test --locked --test corrupt -- --include-ignored fuzz
+    ASYNC_JOURNAL_FUZZ_CASES={{ cases }} cargo test --locked --test corrupt -- --include-ignored --nocapture fuzz
 
 # Inside a container: tests/fd_trace.rs.
 _fd-trace:
