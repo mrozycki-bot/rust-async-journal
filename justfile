@@ -241,6 +241,9 @@ _fuzz cases seed="":
     export ASYNC_JOURNAL_SYSTEMD_VERSION="$(pkg-config --modversion libsystemd)"
     export RUSTFLAGS="-D warnings"
     if [ -n "{{ seed }}" ]; then export ASYNC_JOURNAL_FUZZ_SEED="{{ seed }}"; fi
+    # A failing case keeps its damaged file on the target volume of the image (the fixture is
+    # built again in every run, so a seed alone may not give the same bytes).
+    export ASYNC_JOURNAL_FUZZ_KEEP_DIR=/target/fuzz-failures
     ASYNC_JOURNAL_FUZZ_CASES={{ cases }} cargo test --locked --test corrupt -- --include-ignored --nocapture fuzz
 
 # Inside a container: tests/fd_trace.rs.

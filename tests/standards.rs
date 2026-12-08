@@ -2456,6 +2456,11 @@ fn rule_11_samples() {
     let with_entry = "const KNOWN_LIBSYSTEMD_CRASHES: &[(&str, &str)] = &[\n    (\"case\", \"SIGSEGV on 245\"),\n];\n";
     assert!(!rule_11_approved_lists(Some(with_entry), &[]).is_empty());
     assert!(!rule_11_approved_lists(Some("fn main() {}\n"), &[]).is_empty());
+    // The shape of the real list: a struct type, with brackets in the type before the `=`.
+    let real_empty = "const KNOWN_LIBSYSTEMD_CRASHES: &[KnownCrash] = &[];\n";
+    assert!(rule_11_approved_lists(Some(real_empty), &[]).is_empty());
+    let real_entry = "const KNOWN_LIBSYSTEMD_CRASHES: &[KnownCrash] = &[KnownCrash {\n    case: \"fuzz seed 1\",\n    systemd: 245,\n    signal: 11,\n    why: \"x\",\n}];\n";
+    assert!(!rule_11_approved_lists(Some(real_entry), &[]).is_empty());
     let comments_only = source("valgrind.supp", "# nothing\n\n# still nothing\n");
     assert!(rule_11_approved_lists(None, &[comments_only]).is_empty());
     let entry = source(

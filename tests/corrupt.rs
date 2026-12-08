@@ -13,6 +13,13 @@
 //!   error): a failure;
 //! - still running after 30 s: killed, and a failure.
 //!
+//! To read a damaged file by hand (for example one kept by a failing fuzz case), run the
+//! child's test on its folder: `ASYNC_JOURNAL_CHILD=1 ASYNC_JOURNAL_CORRUPT_DIR=<folder>
+//! cargo test --test corrupt -- --exact read_pass_child --include-ignored --nocapture`.
+//!
+//! A child that exits 0 but wrote "panicked at" to stderr also fails: a panic that did not
+//! end the process (in a thread or task started by the library) must not go unnoticed.
+//!
 //! The child (`read_pass_child`) makes no assertions of its own, because a failed assertion
 //! would also exit with 101. It prints what each call returned as lines of tab-separated
 //! text and exits 0. The parent compares the report with the expected results only for the
@@ -376,6 +383,9 @@ fn judge(case: &str, outcome: &Outcome) -> Result<Option<String>, String> {
         ));
     }
     match (outcome.status.code(), outcome.status.signal()) {
+        (Some(0), _) if outcome.stderr.contains("panicked at") => Err(format!(
+            "{case}: the child exited with code 0 but a Rust panic was reported on its stderr\n{evidence}"
+        )),
         (Some(0), _) => Ok(Some(outcome.stdout.clone())),
         (Some(101), _) => Err(format!(
             "{case}: RUST PANIC in the library (child exit code 101)\n{evidence}"
@@ -849,6 +859,102 @@ fn a_journal_tilde_file_with_a_damaged_header_next_to_a_good_one_is_ignored() {
 }
 
 // ---------------------------------------------------------------------------------------
+// The harness itself (these tests need no journald, so they run everywhere)
+
+fn outcome(raw_wait_status: i32, stderr: &str, timed_out: bool) -> Outcome {
+    Outcome {
+        status: ExitStatus::from_raw(raw_wait_status),
+        timed_out,
+        stdout: "DONE\n".to_owned(),
+        stderr: stderr.to_owned(),
+    }
+}
+
+/// How `judge` classifies a child: 0 is a normal exit, 101 (a Rust panic), any other code,
+/// every signal not in `KNOWN_LIBSYSTEMD_CRASHES`, a timeout and a panic message on stderr
+/// all fail.
+#[test]
+fn the_harness_classifies_child_exits() {
+    assert_eq!(
+        judge("case", &outcome(0, "", false)),
+        Ok(Some("DONE\n".to_owned()))
+    );
+    let failures = [
+        ("exit code 101", outcome(101 << 8, "", false), "RUST PANIC"),
+        (
+            "exit code 1",
+            outcome(1 << 8, "", false),
+            "exited with code 1",
+        ),
+        (
+            "exit code 2",
+            outcome(2 << 8, "", false),
+            "exited with code 2",
+        ),
+        ("SIGSEGV", outcome(11, "", false), "signal 11"),
+        ("SIGABRT", outcome(6, "", false), "signal 6"),
+        ("SIGBUS", outcome(7, "", false), "signal 7"),
+        ("SIGKILL", outcome(9, "", false), "signal 9"),
+        ("a timeout", outcome(9, "", true), "still running after"),
+        (
+            "a timeout that exited 0",
+            outcome(0, "", true),
+            "still running after",
+        ),
+        (
+            "a panic message and exit code 0",
+            outcome(0, "thread 'x' panicked at src/lib.rs:1:1:\nboom", false),
+            "panic was reported",
+        ),
+    ];
+    for (what, outcome, expected) in failures {
+        match judge("case", &outcome) {
+            Err(message) => assert!(
+                message.contains(expected),
+                "{what}: the message does not say `{expected}`: {message}"
+            ),
+            Ok(_) => panic!("{what}: judged as a pass"),
+        }
+    }
+}
+
+/// The list of known crashes starts empty (tests/standards.rs, rule 11, compares it with the
+/// approved list), so no signal can be excused.
+#[test]
+fn no_crash_is_known() {
+    assert!(KNOWN_LIBSYSTEMD_CRASHES.is_empty());
+    assert!(known_crash("fuzz seed 1", 11).is_none());
+}
+
+/// The same seed makes the same changes, whatever the file (the generator is the only source
+/// of randomness), and different seeds make different ones.
+#[test]
+fn the_random_changes_depend_only_on_the_seed() {
+    let mut rng = fastrand::Rng::with_seed(7);
+    let bytes: Vec<u8> = std::iter::repeat_with(|| rng.u8(..))
+        .take(64 * 1024)
+        .collect();
+    let words = Corrupt::new(bytes.clone()).live_words();
+    let apply = |seed: u64| {
+        let mut corrupt = Corrupt::new(bytes.clone());
+        let described = corrupt.random_changes(&mut fastrand::Rng::with_seed(seed), &words);
+        (corrupt.bytes().to_vec(), described)
+    };
+    let mut distinct = std::collections::HashSet::new();
+    for seed in 0..50 {
+        let first = apply(seed);
+        assert_eq!(first, apply(seed), "seed {seed} is not deterministic");
+        assert_ne!(first.0, bytes, "seed {seed} changed nothing");
+        distinct.insert(first.1);
+    }
+    assert!(
+        distinct.len() > 40,
+        "only {} distinct changes in 50 seeds",
+        distinct.len()
+    );
+}
+
+// ---------------------------------------------------------------------------------------
 // The fuzz run
 
 /// How many seeds the fuzz run uses: `ASYNC_JOURNAL_FUZZ_CASES`, 200 by default (20 000 in
@@ -868,6 +974,30 @@ struct FuzzStats {
     fewer_entries: AtomicUsize,
     error_items: AtomicUsize,
     more_entries: AtomicUsize,
+}
+
+/// If `ASYNC_JOURNAL_FUZZ_KEEP_DIR` is set, copies the damaged file of a failing case to
+/// `<dir>/seed-<seed>/` (`just fuzz` sets it to a folder on the target volume of the image),
+/// and returns the lines for the failure message that say where it is and how to read it.
+fn keep_failed_case(seed: u64, case: &CaseDir) -> String {
+    let Some(keep) = std::env::var_os("ASYNC_JOURNAL_FUZZ_KEEP_DIR") else {
+        return String::new();
+    };
+    let target = PathBuf::from(keep).join(format!("seed-{seed}"));
+    let copied = std::fs::create_dir_all(&target).and_then(|()| {
+        std::fs::copy(
+            case.journal.join("test.journal"),
+            target.join("test.journal"),
+        )
+    });
+    match copied {
+        Ok(_) => format!(
+            "\n  the damaged file is kept in {}; read it with the test `read_pass_child` and {ENV_DIR}={} (see the top of tests/corrupt.rs)",
+            target.display(),
+            target.display()
+        ),
+        Err(error) => format!("\n  (could not keep the damaged file: {error})"),
+    }
 }
 
 fn fuzz_case(
@@ -892,7 +1022,8 @@ fn fuzz_case(
     }
     match result {
         Err(message) => Err(format!(
-            "{message}\n  repeat with: just fuzz 1 <image> {seed}  (or ASYNC_JOURNAL_FUZZ_SEED={seed} in a test container)\n  changes: {changes:?}"
+            "{message}\n  repeat with: just fuzz 1 <image> {seed}  (or ASYNC_JOURNAL_FUZZ_SEED={seed} in a test container)\n  changes: {changes:?}\n  note: the fixture is built again in every run, with a random file ID (on systemd 255 and later its hashes depend on it), so a seed always makes the same changes but not always on the same bytes{}",
+            keep_failed_case(seed, &case)
         )),
         Ok(None) => Ok(()),
         Ok(Some(report)) => {

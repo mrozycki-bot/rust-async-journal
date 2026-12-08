@@ -267,7 +267,7 @@ impl Corrupt {
                 10..=11 => {
                     let mut random = [0_u8; 8];
                     rng.fill(&mut random);
-                    self.write_eight(aligned, random, "random bytes")
+                    self.write_eight(aligned, random, &format!("random bytes {random:02x?}"))
                 }
                 _ => {
                     self.bytes.truncate(at);
