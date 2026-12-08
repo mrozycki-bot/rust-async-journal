@@ -42,15 +42,15 @@ entry t=1000000001000000 MESSAGE=e-1
 entry t=1000000003000000 MESSAGE=e-3
 next -> 0 (end)
 -- every read call (V8):
-entry rt=1000000000000000: realtime 0, monotonic 0, cursor 0, get_data(MESSAGE) 0, enumerate_data: 4 fields then end
-entry rt=1000000001000000: realtime 0, monotonic 0, cursor 0, get_data(MESSAGE) 0, enumerate_data: 4 fields then end
-entry rt=1000000002000000: realtime 0, monotonic 0, cursor 0, get_data(MESSAGE) 0, enumerate_data: 4 fields then end
-entry rt=1000000003000000: realtime 0, monotonic 0, cursor 0, get_data(MESSAGE) 0, enumerate_data: 4 fields then end
-entry rt=1000000004000000: realtime 0, monotonic 0, cursor 0, get_data(MESSAGE) 0, enumerate_data: 4 fields then end
-entry rt=1000000006000000: realtime 0, monotonic 0, cursor 0, get_data(MESSAGE) 0, enumerate_data: 4 fields then end
-entry rt=1000000007000000: realtime 0, monotonic 0, cursor 0, get_data(MESSAGE) 0, enumerate_data: 4 fields then end
-entry rt=1000000008000000: realtime 0, monotonic 0, cursor 0, get_data(MESSAGE) 0, enumerate_data: 4 fields then end
-entry rt=1000000009000000: realtime 0, monotonic 0, cursor 0, get_data(MESSAGE) 0, enumerate_data: 4 fields then end
+entry rt=1000000000000000: realtime 0, monotonic 0, cursor 0, get_data(MESSAGE) 0, get_data(PRIORITY) 0, value 0, enumerate_data: 4 fields then end
+entry rt=1000000001000000: realtime 0, monotonic 0, cursor 0, get_data(MESSAGE) 0, get_data(PRIORITY) 0, value 1, enumerate_data: 4 fields then end
+entry rt=1000000002000000: realtime 0, monotonic 0, cursor 0, get_data(MESSAGE) 0, get_data(PRIORITY) 0, value 2, enumerate_data: 4 fields then end
+entry rt=1000000003000000: realtime 0, monotonic 0, cursor 0, get_data(MESSAGE) 0, get_data(PRIORITY) 0, value 3, enumerate_data: 4 fields then end
+entry rt=1000000004000000: realtime 0, monotonic 0, cursor 0, get_data(MESSAGE) 0, get_data(PRIORITY) 0, value 4, enumerate_data: 4 fields then end
+entry rt=1000000006000000: realtime 0, monotonic 0, cursor 0, get_data(MESSAGE) 0, get_data(PRIORITY) 0, value 6, enumerate_data: 4 fields then end
+entry rt=1000000007000000: realtime 0, monotonic 0, cursor 0, get_data(MESSAGE) 0, get_data(PRIORITY) 0, value 7, enumerate_data: 4 fields then end
+entry rt=1000000008000000: realtime 0, monotonic 0, cursor 0, get_data(MESSAGE) 0, get_data(PRIORITY) 0, value 0, enumerate_data: 4 fields then end
+entry rt=1000000009000000: realtime 0, monotonic 0, cursor 0, get_data(MESSAGE) 0, get_data(PRIORITY) 0, value 1, enumerate_data: 4 fields then end
 next -> 0 (end)
 damaged object at offset 3736256 (mode size)
 -- no filter:
@@ -69,15 +69,15 @@ entry t=1000000001000000 MESSAGE=e-1
 entry t=1000000003000000 MESSAGE=e-3
 next -> 0 (end)
 -- every read call (V8):
-entry rt=1000000000000000: realtime 0, monotonic 0, cursor 0, get_data(MESSAGE) 0, enumerate_data: 4 fields then end
-entry rt=1000000001000000: realtime 0, monotonic 0, cursor 0, get_data(MESSAGE) 0, enumerate_data: 4 fields then end
-entry rt=1000000002000000: realtime 0, monotonic 0, cursor 0, get_data(MESSAGE) 0, enumerate_data: 4 fields then end
-entry rt=1000000003000000: realtime 0, monotonic 0, cursor 0, get_data(MESSAGE) 0, enumerate_data: 4 fields then end
-entry rt=1000000004000000: realtime 0, monotonic 0, cursor 0, get_data(MESSAGE) 0, enumerate_data: 4 fields then end
-entry rt=1000000006000000: realtime 0, monotonic 0, cursor 0, get_data(MESSAGE) 0, enumerate_data: 4 fields then end
-entry rt=1000000007000000: realtime 0, monotonic 0, cursor 0, get_data(MESSAGE) 0, enumerate_data: 4 fields then end
-entry rt=1000000008000000: realtime 0, monotonic 0, cursor 0, get_data(MESSAGE) 0, enumerate_data: 4 fields then end
-entry rt=1000000009000000: realtime 0, monotonic 0, cursor 0, get_data(MESSAGE) 0, enumerate_data: 4 fields then end
+entry rt=1000000000000000: realtime 0, monotonic 0, cursor 0, get_data(MESSAGE) 0, get_data(PRIORITY) 0, value 0, enumerate_data: 4 fields then end
+entry rt=1000000001000000: realtime 0, monotonic 0, cursor 0, get_data(MESSAGE) 0, get_data(PRIORITY) 0, value 1, enumerate_data: 4 fields then end
+entry rt=1000000002000000: realtime 0, monotonic 0, cursor 0, get_data(MESSAGE) 0, get_data(PRIORITY) 0, value 2, enumerate_data: 4 fields then end
+entry rt=1000000003000000: realtime 0, monotonic 0, cursor 0, get_data(MESSAGE) 0, get_data(PRIORITY) 0, value 3, enumerate_data: 4 fields then end
+entry rt=1000000004000000: realtime 0, monotonic 0, cursor 0, get_data(MESSAGE) 0, get_data(PRIORITY) 0, value 4, enumerate_data: 4 fields then end
+entry rt=1000000006000000: realtime 0, monotonic 0, cursor 0, get_data(MESSAGE) 0, get_data(PRIORITY) 0, value 6, enumerate_data: 4 fields then end
+entry rt=1000000007000000: realtime 0, monotonic 0, cursor 0, get_data(MESSAGE) 0, get_data(PRIORITY) 0, value 7, enumerate_data: 4 fields then end
+entry rt=1000000008000000: realtime 0, monotonic 0, cursor 0, get_data(MESSAGE) 0, get_data(PRIORITY) 0, value 0, enumerate_data: 4 fields then end
+entry rt=1000000009000000: realtime 0, monotonic 0, cursor 0, get_data(MESSAGE) 0, get_data(PRIORITY) 0, value 1, enumerate_data: 4 fields then end
 next -> 0 (end)
 damaged object at offset 3736096 (mode data)
 -- no filter:
@@ -100,16 +100,16 @@ entry t=1000000007000000 MESSAGE=e-7
 entry t=1000000009000000 MESSAGE=e-9
 next -> 0 (end)
 -- every read call (V8):
-entry rt=1000000000000000: realtime 0, monotonic 0, cursor 0, get_data(MESSAGE) 0, enumerate_data: 4 fields then end
-entry rt=1000000001000000: realtime 0, monotonic 0, cursor 0, get_data(MESSAGE) 0, enumerate_data: 4 fields then end
-entry rt=1000000002000000: realtime 0, monotonic 0, cursor 0, get_data(MESSAGE) 0, enumerate_data: 4 fields then end
-entry rt=1000000003000000: realtime 0, monotonic 0, cursor 0, get_data(MESSAGE) 0, enumerate_data: 4 fields then end
-entry rt=1000000004000000: realtime 0, monotonic 0, cursor 0, get_data(MESSAGE) 0, enumerate_data: 4 fields then end
-entry rt=1000000005000000: realtime 0, monotonic 0, cursor 0, get_data(MESSAGE) -EBADMSG, enumerate_data: 2 fields then -EBADMSG
-entry rt=1000000006000000: realtime 0, monotonic 0, cursor 0, get_data(MESSAGE) 0, enumerate_data: 4 fields then end
-entry rt=1000000007000000: realtime 0, monotonic 0, cursor 0, get_data(MESSAGE) 0, enumerate_data: 4 fields then end
-entry rt=1000000008000000: realtime 0, monotonic 0, cursor 0, get_data(MESSAGE) 0, enumerate_data: 4 fields then end
-entry rt=1000000009000000: realtime 0, monotonic 0, cursor 0, get_data(MESSAGE) 0, enumerate_data: 4 fields then end
+entry rt=1000000000000000: realtime 0, monotonic 0, cursor 0, get_data(MESSAGE) 0, get_data(PRIORITY) 0, value 0, enumerate_data: 4 fields then end
+entry rt=1000000001000000: realtime 0, monotonic 0, cursor 0, get_data(MESSAGE) 0, get_data(PRIORITY) 0, value 1, enumerate_data: 4 fields then end
+entry rt=1000000002000000: realtime 0, monotonic 0, cursor 0, get_data(MESSAGE) 0, get_data(PRIORITY) 0, value 2, enumerate_data: 4 fields then end
+entry rt=1000000003000000: realtime 0, monotonic 0, cursor 0, get_data(MESSAGE) 0, get_data(PRIORITY) 0, value 3, enumerate_data: 4 fields then end
+entry rt=1000000004000000: realtime 0, monotonic 0, cursor 0, get_data(MESSAGE) 0, get_data(PRIORITY) 0, value 4, enumerate_data: 4 fields then end
+entry rt=1000000005000000: realtime 0, monotonic 0, cursor 0, get_data(MESSAGE) -EBADMSG, get_data(PRIORITY) -EBADMSG, enumerate_data: 2 fields then -EBADMSG
+entry rt=1000000006000000: realtime 0, monotonic 0, cursor 0, get_data(MESSAGE) 0, get_data(PRIORITY) 0, value 6, enumerate_data: 4 fields then end
+entry rt=1000000007000000: realtime 0, monotonic 0, cursor 0, get_data(MESSAGE) 0, get_data(PRIORITY) 0, value 7, enumerate_data: 4 fields then end
+entry rt=1000000008000000: realtime 0, monotonic 0, cursor 0, get_data(MESSAGE) 0, get_data(PRIORITY) 0, value 0, enumerate_data: 4 fields then end
+entry rt=1000000009000000: realtime 0, monotonic 0, cursor 0, get_data(MESSAGE) 0, get_data(PRIORITY) 0, value 1, enumerate_data: 4 fields then end
 next -> 0 (end)
 == V1 Tail scenarios
 -- 1 entries exist, no filter, a2 order, fallback

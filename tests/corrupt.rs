@@ -725,25 +725,28 @@ fn a_damaged_message_data_object_is_reported_as_in_v8() {
                     check("rt", format!("ok:{}", realtime_of(*i)));
                     check("msg", format!("ok:\"e-{i}\""));
                     check("whole", format!("ok:\"e-{i}\""));
+                    check("prio", format!("ok:\"{}\"", i % 8));
                     check("fields", "4:ok".to_owned());
                 } else if old {
                     check("msg", format!("err:sd_journal_get_data/{ebadmsg}"));
+                    // V8 and DESIGN.md 6.4: on 245 `get_data` walks the entry's items in
+                    // order and meets the damaged MESSAGE object first, so PRIORITY (stored
+                    // after it) is unreadable too.
+                    check("prio", format!("err:sd_journal_get_data/{ebadmsg}"));
                     check(
                         "fields",
                         format!("2:err:sd_journal_enumerate_data/{ebadmsg}"),
                     );
                 } else {
                     check("msg", "ok:none".to_owned());
+                    // V8 and DESIGN.md 6.4: PRIORITY reads normally.
+                    check("prio", "ok:\"5\"".to_owned());
                     check("fields", "3:ok".to_owned());
                 }
                 if *i == 5 {
                     // DESIGN.md 6.4 (as corrected): the timestamp of the damaged entry is
                     // read fine on every version.
                     check("rt", format!("ok:{}", realtime_of(5)));
-                    // Not compared: the PRIORITY read on entry 5 is not in 6.4 or V8 (on 245
-                    // it is -EBADMSG too, because get_data walks the entry's items in order and
-                    // meets the damaged MESSAGE object first: DESIGN.md 6.4 records that, but
-                    // V8 does not check it). It stays in the report.
                     for what in ["mono", "cursor"] {
                         if !item[what].starts_with("ok:") {
                             check(what, "ok:...".to_owned());

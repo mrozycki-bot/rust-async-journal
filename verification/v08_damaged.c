@@ -18,6 +18,15 @@ int main(int argc, char **argv) {
         free(c);
         const void *d; size_t l;
         int r4 = sd_journal_get_data(j, "MESSAGE", &d, &l);
+        /* PRIORITY is stored after MESSAGE in the entry: on some versions a damaged MESSAGE
+           object makes it unreadable too (DESIGN.md 6.4). */
+        char prio[64];
+        const void *pd; size_t pl;
+        int r5 = sd_journal_get_data(j, "PRIORITY", &pd, &pl);
+        if (r5 < 0)
+            snprintf(prio, sizeof prio, "%s", rv(r5));
+        else
+            snprintf(prio, sizeof prio, "%d, value %.*s", r5, (int)(pl > 9 ? pl - 9 : 0), (const char *)pd + 9);
         int ok = 0, first_err = 0, er;
         sd_journal_restart_data(j);
         for (int k = 0; k < 100; k++) {
@@ -27,11 +36,12 @@ int main(int argc, char **argv) {
             ok++;
         }
         /* rv() rotates through four static buffers, so five calls in one printf would
-           overwrite the first result with the fifth; the last column is printed apart. */
+           overwrite the first result with the fifth; the last column is printed apart (so is
+           PRIORITY, which is formatted into its own buffer above). */
         char last[32];
         snprintf(last, sizeof last, "%s", first_err ? rv(first_err) : "end");
-        printf("entry rt=%llu: realtime %s, monotonic %s, cursor %s, get_data(MESSAGE) %s, enumerate_data: %d fields then %s\n",
-               (unsigned long long)rt, rv(r1), rv(r2), rv(r3), rv(r4), ok, last);
+        printf("entry rt=%llu: realtime %s, monotonic %s, cursor %s, get_data(MESSAGE) %s, get_data(PRIORITY) %s, enumerate_data: %d fields then %s\n",
+               (unsigned long long)rt, rv(r1), rv(r2), rv(r3), rv(r4), prio, ok, last);
     }
     sd_journal_close(j);
     return 0;
