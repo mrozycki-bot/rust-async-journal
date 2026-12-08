@@ -5,7 +5,7 @@
 //! two-boot fixture, compressed fixtures and one damaged-data helper (the start of
 //! `Corrupt`). Phase 3 adds `LiveWriter` (entries sent to a running journald) and the helpers
 //! that move a new file into a followed folder. Part B adds `rotate()` and the helpers for the
-//! namespace folders.
+//! namespace folders. Phase 4 adds `Corrupt` (in `corrupt.rs`), which the corruption tests use.
 //!
 //! Every test file that uses these includes them with `#[macro_use] mod common;`.
 
@@ -21,8 +21,10 @@ use std::time::Duration;
 use async_journal::{BootId, FieldName, Journal};
 use futures::StreamExt;
 
+mod corrupt;
 mod live;
 
+pub use corrupt::{Corrupt, HeaderField};
 pub use live::LiveWriter;
 
 /// The boot ID of every entry made by [`FixtureBuilder::standard`]; the same as in the
@@ -359,35 +361,9 @@ pub fn compression_of(path: &Path) -> Vec<&'static str> {
 /// the field is (verification/corrupt.c, mode `data`, and DESIGN.md 6.4). The payload must
 /// be in exactly one data object of the file.
 pub fn damage_data_object(path: &Path, payload: &[u8]) {
-    let mut bytes = std::fs::read(path).expect("read the journal file");
-    // A data object is a header and five 8-byte fields before the payload (64 bytes), or 72
-    // in the compact format of systemd 252 and later.
-    let mut hits = Vec::new();
-    let first_byte = *payload.first().expect("a payload");
-    for start in 72..bytes.len().saturating_sub(payload.len()) {
-        // The cheap test first: the file is mostly zero bytes, and this runs under Valgrind too.
-        if bytes[start] != first_byte || bytes.get(start..start + payload.len()) != Some(payload) {
-            continue;
-        }
-        for payload_offset in [64_usize, 72] {
-            let Some(object) = start.checked_sub(payload_offset) else {
-                continue;
-            };
-            let size = bytes
-                .get(object + 8..object + 16)
-                .map(|size| u64::from_le_bytes(size.try_into().expect("eight bytes")));
-            let is_data_object = bytes.get(object) == Some(&1);
-            if object % 8 == 0
-                && is_data_object
-                && size == Some((payload_offset + payload.len()) as u64)
-            {
-                hits.push(object);
-            }
-        }
-    }
-    assert_eq!(hits.len(), 1, "expected one data object, found {hits:?}");
-    bytes[hits[0]] = 0x7f;
-    std::fs::write(path, bytes).expect("write the damaged file");
+    let mut corrupt = Corrupt::from_file(path);
+    corrupt.damage_data_object(payload);
+    std::fs::write(path, corrupt.bytes()).expect("write the damaged file");
 }
 
 /// The boot ID with these 32 hexadecimal digits.

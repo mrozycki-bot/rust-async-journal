@@ -1111,15 +1111,19 @@ const CI_JOBS: [(&str, &str); 8] = [
     ("ci-ok", "just ci-ok "),
 ];
 
-/// The jobs of `nightly.yml`.
-const NIGHTLY_JOBS: [(&str, &str); 1] = [("latest-deps", "just test-latest-deps")];
+/// The jobs of `nightly.yml`: the newest dependencies, and the full corruption fuzz run
+/// (PLAN.md 3.6, 20 000 cases) on every image.
+const NIGHTLY_JOBS: [(&str, &str); 2] = [
+    ("latest-deps", "just test-latest-deps"),
+    ("fuzz-long", "just fuzz 20000 "),
+];
 
 /// The images the `test` job runs on.
 const TEST_IMAGES: [&str; 3] = ["245", "255", "latest"];
 
-/// Every job in `required` exists and has a step that runs its recipe. The `test` job also
-/// runs every image and does not stop at the first failing one, and `ci.yml` cancels older
-/// runs of a pull request only (`is_ci`).
+/// Every job in `required` exists and has a step that runs its recipe. The `test` job (and
+/// the nightly `fuzz-long`) also runs every image and does not stop at the first failing
+/// one, and `ci.yml` cancels older runs of a pull request only (`is_ci`).
 fn rule_9_required_jobs(
     name: &str,
     text: &str,
@@ -1159,7 +1163,8 @@ fn rule_9_required_jobs(
                 recipe.trim_end()
             ));
         }
-        if *job == "test" && is_ci {
+        // The jobs that run on every image: `test` in ci.yml, `fuzz-long` in nightly.yml.
+        if (*job == "test" && is_ci) || (*job == "fuzz-long" && !is_ci) {
             let compact = without_whitespace(
                 &body
                     .iter()
@@ -1170,13 +1175,13 @@ fn rule_9_required_jobs(
             for image in TEST_IMAGES {
                 if !compact.contains(image) {
                     violations.push(format!(
-                        "{name}: the job `test` does not run on image {image}"
+                        "{name}: the job `{job}` does not run on image {image}"
                     ));
                 }
             }
             if !compact.contains("fail-fast:false") {
                 violations.push(format!(
-                    "{name}: the job `test` must set `fail-fast: false`, so one image does not hide the others"
+                    "{name}: the job `{job}` must set `fail-fast: false`, so one image does not hide the others"
                 ));
             }
         }
@@ -2364,12 +2369,15 @@ fn complete_ci() -> String {
         )
 }
 
+/// A nightly workflow with every job that `NIGHTLY_JOBS` requires.
+const GOOD_NIGHTLY: &str = "name: nightly\non:\n  schedule:\n    - cron: '0 3 * * *'\npermissions:\n  contents: read\njobs:\n  latest-deps:\n    timeout-minutes: 60\n    steps:\n      - run: just test-latest-deps\n  fuzz-long:\n    timeout-minutes: 180\n    strategy:\n      fail-fast: false\n      matrix:\n        image: [\"245\", \"255\", latest]\n    steps:\n      - run: just fuzz 20000 ${{ matrix.image }}\n";
+
 #[test]
 fn rule_9_needs_both_workflow_files() {
     let ci = complete_ci();
     let only_ci = vec![source(".github/workflows/ci.yml", &ci)];
     assert!(!rule_9_workflows(&only_ci).is_empty());
-    let nightly = "name: nightly\non:\n  schedule:\n    - cron: '0 3 * * *'\npermissions:\n  contents: read\njobs:\n  latest-deps:\n    timeout-minutes: 60\n    steps:\n      - run: just test-latest-deps\n";
+    let nightly = GOOD_NIGHTLY;
     let both = vec![
         source(".github/workflows/ci.yml", &ci),
         source(".github/workflows/nightly.yml", nightly),
@@ -2395,6 +2403,37 @@ fn rule_9_needs_both_workflow_files() {
         source(".github/workflows/nightly.yml", &other_recipe),
     ];
     assert!(!rule_9_workflows(&files).is_empty());
+    // The nightly fuzz run: it must exist, run the full 20 000 cases, run on every image and
+    // not stop at the first failing one.
+    let broken_nightlies = [
+        (
+            "no fuzz-long job",
+            nightly.replace("fuzz-long:", "fuzz-short:"),
+        ),
+        (
+            "fewer cases",
+            nightly.replace("just fuzz 20000", "just fuzz 200"),
+        ),
+        (
+            "another recipe",
+            nightly.replace("just fuzz 20000 ${{ matrix.image }}", "just fmt"),
+        ),
+        ("an image missing", nightly.replace("\"245\", ", "")),
+        (
+            "fail-fast",
+            nightly.replace("fail-fast: false", "fail-fast: true"),
+        ),
+    ];
+    for (what, text) in broken_nightlies {
+        let files = vec![
+            source(".github/workflows/ci.yml", &ci),
+            source(".github/workflows/nightly.yml", &text),
+        ];
+        assert!(
+            !rule_9_workflows(&files).is_empty(),
+            "accepted ({what}):\n{text}"
+        );
+    }
 }
 
 #[test]
@@ -2747,7 +2786,7 @@ fn rule_9_required_jobs_samples() {
         );
     }
     // The shape of a nightly workflow: no concurrency, and no `test` job.
-    let nightly = "jobs:\n  latest-deps:\n    steps:\n      - run: just test-latest-deps\n";
+    let nightly = &GOOD_NIGHTLY[GOOD_NIGHTLY.find("jobs:").unwrap()..];
     assert!(rule_9_required_jobs("nightly.yml", nightly, &NIGHTLY_JOBS, false).is_empty());
     assert!(!rule_9_required_jobs("nightly.yml", "jobs:\n  x:\n", &NIGHTLY_JOBS, false).is_empty());
 }
