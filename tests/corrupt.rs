@@ -77,14 +77,30 @@ struct KnownCrash {
     why: &'static str,
 }
 
-// The list starts empty. A case is added only with the project owner's explicit permission
-// (CONTRIBUTING.md section 5), in the same change as the approved list in tests/standards.rs.
-const KNOWN_LIBSYSTEMD_CRASHES: &[KnownCrash] = &[];
+// The one approved entry (for-owner-review.md, notes 71 and 72; the owner approved it in chat).
+// More entries only with the project owner's explicit permission (CONTRIBUTING.md section 5),
+// in the same change as the approved list in tests/standards.rs.
+const KNOWN_LIBSYSTEMD_CRASHES: &[KnownCrash] = &[KnownCrash {
+    case: "header data_hash_table_size = u64::MAX",
+    systemd: 245,
+    signal: 11,
+    why: "systemd 245 reads a wild address in sd_journal_next when a match is set and the header field data_hash_table_size has its top bit set; 255 and later do not crash (DESIGN.md 6.20)",
+}];
 
 fn known_crash(case: &str, signal: i32) -> Option<&'static KnownCrash> {
-    KNOWN_LIBSYSTEMD_CRASHES.iter().find(|known| {
-        known.case == case && known.systemd == systemd_version() && known.signal == signal
-    })
+    known_crash_in(KNOWN_LIBSYSTEMD_CRASHES, case, systemd_version(), signal)
+}
+
+/// `known_crash` for a given list and systemd version: an entry excuses a crash only on the
+/// version it names, so a crash in the same case on any other version still fails.
+fn known_crash_in<'a>(
+    list: &'a [KnownCrash],
+    case: &str,
+    version: u32,
+    signal: i32,
+) -> Option<&'a KnownCrash> {
+    list.iter()
+        .find(|known| known.case == case && known.systemd == version && known.signal == signal)
 }
 
 // ---------------------------------------------------------------------------------------
@@ -711,22 +727,23 @@ fn a_damaged_message_data_object_is_reported_as_in_v8() {
                     check("whole", format!("ok:\"e-{i}\""));
                     check("fields", "4:ok".to_owned());
                 } else if old {
-                    // DESIGN.md 6.4: `sd_journal_get_realtime_usec` is -EBADMSG on 245.
-                    check("rt", format!("err:sd_journal_get_realtime_usec/{ebadmsg}"));
                     check("msg", format!("err:sd_journal_get_data/{ebadmsg}"));
                     check(
                         "fields",
                         format!("2:err:sd_journal_enumerate_data/{ebadmsg}"),
                     );
                 } else {
-                    check("rt", format!("ok:{}", realtime_of(5)));
                     check("msg", "ok:none".to_owned());
                     check("fields", "3:ok".to_owned());
                 }
                 if *i == 5 {
+                    // DESIGN.md 6.4 (as corrected): the timestamp of the damaged entry is
+                    // read fine on every version.
+                    check("rt", format!("ok:{}", realtime_of(5)));
                     // Not compared: the PRIORITY read on entry 5 is not in 6.4 or V8 (on 245
                     // it is -EBADMSG too, because get_data walks the entry's items in order and
-                    // meets the damaged MESSAGE object first). It stays in the report.
+                    // meets the damaged MESSAGE object first: DESIGN.md 6.4 records that, but
+                    // V8 does not check it). It stays in the report.
                     for what in ["mono", "cursor"] {
                         if !item[what].starts_with("ok:") {
                             check(what, "ok:...".to_owned());
@@ -810,8 +827,9 @@ fn header_fields_set_to_zero_and_to_the_maximum_do_not_panic() {
 /// The one crash the fuzz run found (for-owner-review.md, note 71): with `data_hash_table_size`
 /// at `u64::MAX`, libsystemd 245 reads a wild address as soon as a match is looked up
 /// (`SIGSEGV`; the child's `unit-b` pass). 255 and later return no entries. This case is the
-/// reproducer, and it fails on 245 until the project owner decides what to do about it; it is
-/// deliberately not in `KNOWN_LIBSYSTEMD_CRASHES`.
+/// reproducer. It is the one entry of `KNOWN_LIBSYSTEMD_CRASHES` (approved by the owner,
+/// for systemd 245 only), so on 245 the SIGSEGV is excused and on every other version a
+/// crash here is a failure. The random changes of the fuzz run never touch this field.
 #[test]
 #[ignore = "needs the test container; run just test"]
 fn a_data_hash_table_size_of_u64_max_does_not_crash_libsystemd() {
@@ -918,12 +936,59 @@ fn the_harness_classifies_child_exits() {
     }
 }
 
-/// The list of known crashes starts empty (tests/standards.rs, rule 11, compares it with the
-/// approved list), so no signal can be excused.
+/// The one known crash (tests/standards.rs, rule 11, compares the list with the approved one)
+/// is excused only for its own case, signal and systemd version: on 246 and later, with
+/// another signal or in another case, the same crash is a failure.
 #[test]
-fn no_crash_is_known() {
-    assert!(KNOWN_LIBSYSTEMD_CRASHES.is_empty());
+fn the_known_crash_is_excused_only_on_its_own_version_case_and_signal() {
+    let case = "header data_hash_table_size = u64::MAX";
+    let excused = |case: &str, version: u32, signal: i32| {
+        known_crash_in(KNOWN_LIBSYSTEMD_CRASHES, case, version, signal).is_some()
+    };
+    assert!(excused(case, 245, 11));
+    for version in [0, 244, 246, 254, 255, 259, 261] {
+        assert!(!excused(case, version, 11), "excused on systemd {version}");
+    }
+    assert!(!excused(case, 245, 6), "excused for SIGABRT");
+    assert!(!excused(case, 245, 7), "excused for SIGBUS");
+    assert!(!excused("fuzz seed 732", 245, 11), "excused in a fuzz case");
+    assert!(
+        !excused("header magic = 0", 245, 11),
+        "excused in another case"
+    );
+    assert_eq!(KNOWN_LIBSYSTEMD_CRASHES.len(), 1);
     assert!(known_crash("fuzz seed 1", 11).is_none());
+}
+
+/// The random changes never touch `data_hash_table_size` (bytes 112 to 119): libsystemd 245
+/// crashes on some values of it, and the one dedicated test covers that (note 72).
+#[test]
+fn the_random_changes_never_touch_the_data_hash_table_size() {
+    let mut rng = fastrand::Rng::with_seed(11);
+    let mut bytes: Vec<u8> = std::iter::repeat_with(|| rng.u8(..)).take(4096).collect();
+    // A header of 240 bytes, so that header edits are drawn often.
+    bytes[88..96].copy_from_slice(&240_u64.to_le_bytes());
+    let field = HeaderField::DataHashTableSize.offset();
+    let words = Corrupt::new(bytes.clone()).live_words();
+    let mut touched_header = false;
+    for seed in 0..5_000 {
+        let mut corrupt = Corrupt::new(bytes.clone());
+        corrupt.random_changes(&mut fastrand::Rng::with_seed(seed), &words);
+        let after = corrupt.bytes();
+        // A truncation that cuts into the field is fine: it leaves no field to damage.
+        if after.len() >= field + 8 {
+            assert_eq!(
+                after[field..field + 8],
+                bytes[field..field + 8],
+                "seed {seed} changed data_hash_table_size"
+            );
+        }
+        touched_header |= after.get(..field) != bytes.get(..field);
+    }
+    assert!(
+        touched_header,
+        "no seed changed the header: the test checks nothing"
+    );
 }
 
 /// The same seed makes the same changes, whatever the file (the generator is the only source

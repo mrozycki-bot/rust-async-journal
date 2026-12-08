@@ -208,11 +208,15 @@ impl Journal {
     ///
     /// # Example
     ///
-    /// This one runs for real: the hidden lines write a small journal file with
-    /// `systemd-journal-remote`, as the integration tests do, so it needs the test container
-    /// (`just test`).
+    /// The hidden lines write a small journal file with `systemd-journal-remote`, as the
+    /// integration tests do.
     ///
-    /// ```
+    // This example is `no_run` (it is compiled, never run) because it needs
+    // `systemd-journal-remote`, which exists only in the test container; run by a plain
+    // `cargo test --doc` elsewhere it would fail, and a doc test cannot carry the one
+    // allowed `#[ignore]` reason (`tests/standards.rs`, rule 7, rejects a doc test marked
+    // `ignore`). The same read is run for real by `tests/read.rs` and `tests/filter.rs`.
+    /// ```no_run
     /// use async_journal::{FieldName, Filter, Journal, Priority};
     /// use futures::StreamExt;
     ///

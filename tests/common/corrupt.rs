@@ -20,8 +20,8 @@ pub enum HeaderField {
     TailObjectOffset,
     NObjects,
     /// `data_hash_table_size`. Not in [`HeaderField::ALL`]: libsystemd 245 crashes when it
-    /// is `u64::MAX` and a match is set, so `tests/corrupt.rs` tests it on its own
-    /// (for-owner-review.md, note 71).
+    /// is `u64::MAX` and a match is set, so `tests/corrupt.rs` tests it on its own, and the
+    /// random changes keep out of it (for-owner-review.md, notes 71 and 72).
     DataHashTableSize,
 }
 
@@ -234,7 +234,10 @@ impl Corrupt {
     }
 
     /// An offset to damage, picked from `rng`: 20 % in the header, 70 % at (or just after)
-    /// a non-zero word in `live_words`, 10 % anywhere in the file.
+    /// a non-zero word in `live_words`, 10 % anywhere in the file. An offset inside
+    /// `data_hash_table_size` moves to the first byte after it (no extra draw, so a seed
+    /// keeps making the same kind of change), because libsystemd 245 crashes on some values
+    /// of that field (note 72).
     fn pick_offset(&self, rng: &mut fastrand::Rng, live_words: &[usize]) -> usize {
         let len = self.bytes.len();
         if len == 0 {
@@ -247,7 +250,16 @@ impl Corrupt {
             }
             _ => rng.usize(0..len),
         };
-        at.min(len - 1)
+        let field = HeaderField::DataHashTableSize.offset();
+        let in_field = |at: usize| (field..field + 8).contains(&at);
+        let at = if in_field(at) { field + 8 } else { at };
+        let at = at.min(len - 1);
+        // A file that ends inside the field: the byte before it.
+        if in_field(at) {
+            field - 1
+        } else {
+            at
+        }
     }
 
     /// Applies 1 to 8 random changes driven by `rng`: flip a bit, write a random byte, write 8

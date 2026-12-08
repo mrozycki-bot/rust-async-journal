@@ -450,6 +450,12 @@ impl<F> Follow<F> {
             return Ok(Waited::Changed);
         }
         // The fd is not ready. libsystemd may still want `process` at a deadline.
+        //
+        // Known test gap (accepted by the owner): no
+        // integration test reaches the finite-deadline branch below, because libsystemd
+        // reports a finite `sd_journal_get_timeout` only for journal files on a network file
+        // system (DESIGN.md 6.11, V18) and the test containers have none. The unit tests of
+        // `wait_for` and of the timer cover the conversion and the `Sleep` handling.
         let timeout = raw.timeout_usec()?;
         let now = match timeout {
             Some(_) => sys::monotonic_now_usec()?,

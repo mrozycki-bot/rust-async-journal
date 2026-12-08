@@ -407,6 +407,11 @@ impl RawJournal {
         // and `j->data_threshold = sz`, so it touches neither the mmap cache nor the
         // decompression buffer that `data` points into. The returned slice borrows `self`
         // mutably, so no call that could invalidate `data` can happen while it lives.
+        //
+        // This rests on libsystemd's implementation, not on a guarantee in its documentation,
+        // so it must be re-verified against every new systemd version (read that version's
+        // `sd_journal_set_data_threshold`; DESIGN.md, "Large values") before the crate
+        // claims to support it.
         unsafe { slice_from_libsystemd(CALL, data, len) }
     }
 

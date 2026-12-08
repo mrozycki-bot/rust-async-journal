@@ -68,10 +68,18 @@ impl JournalWatch {
         let mut guard = match self.fd.poll_read_ready(cx) {
             Poll::Pending => return Poll::Pending,
             Poll::Ready(Ok(guard)) => guard,
+            // Known test gap (accepted by the owner): no
+            // integration test makes `poll_read_ready` fail, because nothing can make the
+            // reactor fail on demand. The rule of A10 that handles this error (and an error
+            // from `process` below) is tested with other errors, and creating the watch
+            // without a runtime is tested through `tests/coop.rs`.
             Poll::Ready(Err(error)) => {
                 return Poll::Ready(Err(io_error("AsyncFd::poll_read_ready", &error)))
             }
         };
+        // Known test gap (same decision): no test makes `sd_journal_process` fail on a
+        // journal that is otherwise working, because libsystemd gives no way to provoke
+        // it. A failure goes through the error rule of A10 like any read error.
         let result = journal.process();
         guard.clear_ready();
         Poll::Ready(result)

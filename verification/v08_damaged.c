@@ -26,8 +26,12 @@ int main(int argc, char **argv) {
             if (er < 0) { first_err = er; break; }
             ok++;
         }
+        /* rv() rotates through four static buffers, so five calls in one printf would
+           overwrite the first result with the fifth; the last column is printed apart. */
+        char last[32];
+        snprintf(last, sizeof last, "%s", first_err ? rv(first_err) : "end");
         printf("entry rt=%llu: realtime %s, monotonic %s, cursor %s, get_data(MESSAGE) %s, enumerate_data: %d fields then %s\n",
-               (unsigned long long)rt, rv(r1), rv(r2), rv(r3), rv(r4), ok, first_err ? rv(first_err) : "end");
+               (unsigned long long)rt, rv(r1), rv(r2), rv(r3), rv(r4), ok, last);
     }
     sd_journal_close(j);
     return 0;

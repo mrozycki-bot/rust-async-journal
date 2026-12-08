@@ -52,6 +52,9 @@ pub enum Error {
 }
 
 pub struct Journal { /* sd_journal*, fd */ }
+// Further derives, beyond what is shown: Filter: Debug, Clone, Default, PartialEq, Eq.
+// Namespace and SeekTo: Debug, Clone, PartialEq, Eq. Priority: Debug, Clone, Copy,
+// PartialEq, Eq, Hash, PartialOrd, Ord.
 
 /// A name given to Named or NamedAndDefault that can never be a namespace (empty, ".",
 /// "..", or containing '/' or a NUL byte) makes open_system return
@@ -131,11 +134,17 @@ pub enum SeekTo {
     Cursor(String),
 }
 
+/// Clone, Copy, PartialEq, Eq, Hash. Display and Debug both show the 32 lowercase hex
+/// digits (the form of the journal field `_BOOT_ID`).
 pub struct BootId([u8; 16]);
 impl BootId {
     /// sd_id128_get_boot
     pub fn current() -> Result<Self>;
+    /// A boot ID the caller knows, for `SeekTo::Monotonic`.
+    pub fn from_bytes(bytes: [u8; 16]) -> Self;
+    pub fn as_bytes(&self) -> &[u8; 16];
 }
+impl fmt::Display for BootId { /* 32 lowercase hex digits */ }
 
 /// A journal field name. Cannot be changed once built.
 /// Eq, Hash and Debug look only at the name bytes.
@@ -149,8 +158,9 @@ impl FieldName<'_> {
     pub const SYSTEMD_UNIT: FieldName<'static>;      // _SYSTEMD_UNIT
 
     /// The name, without the zero byte. ASCII for names from the macro, the constants
-    /// and new(); for names from an entry, whatever bytes the entry holds.
-    pub fn as_bytes(&self) -> &[u8];
+    /// and new(); for names from an entry, whatever bytes the entry holds. The result
+    /// has the name's own lifetime `'a`, not the borrow of the `FieldName`.
+    pub fn as_bytes(&self) -> &'a [u8];
 }
 
 impl<'a> FieldName<'a> {
@@ -186,10 +196,12 @@ impl EntryRef<'_> {
     pub fn for_each_field(&mut self, f: impl FnMut(FieldName<'_>, FieldRef<'_>)) -> Result<()>;
 }
 
-pub struct FieldRef<'e> { /* &'e [u8], and the threshold it was read with */ }
-impl FieldRef<'_> {
-    /// Raw value bytes (without the "NAME=" prefix). Not guaranteed UTF-8.
-    pub fn value(&self) -> &[u8];
+/// Debug, Clone, Copy, PartialEq, Eq.
+pub struct FieldRef<'e> { /* &'e [u8], and the may_be_truncated flag computed when it was read */ }
+impl<'e> FieldRef<'e> {
+    /// Raw value bytes (without the "NAME=" prefix). Not guaranteed UTF-8. Has the
+    /// lifetime `'e` of the borrowed entry, not that of the `FieldRef`.
+    pub fn value(&self) -> &'e [u8];
     /// true if the value may have been cut short by libsystemd's data threshold;
     /// false means the value is certainly complete. See "Large values".
     pub fn may_be_truncated(&self) -> bool;
@@ -252,6 +264,7 @@ if let Some(msg) = entry.field(FieldName::MESSAGE)? {
 - `field_whole()` sets the threshold to 0, reads the field, and sets the threshold back. The whole value is decompressed into libsystemd's internal buffer and returned borrowed, like any other value; copying it into a buffer of the caller's own is the caller's choice. libsystemd cannot decompress into a buffer the caller provides. If setting the threshold fails, the error is returned.
 - `for_each_field` passes each value as a `FieldRef`, so the flag is there too. A value found to be possibly cut short can be read whole afterwards with `field_whole()`, once the callback has returned.
 - A value read with `field_whole()` reports `may_be_truncated() == false`.
+- **Re-verify on every new systemd version.** `field_whole()` restores the threshold while the borrowed value is still in use. That is sound only because `sd_journal_set_data_threshold` does nothing but check its arguments and store the number (read in the source of v245, v255, v259 and `main`): it does not touch the mapped data or the decompression buffer that the returned pointer refers to. libsystemd's documentation lists the calls that invalidate the pointer (the next `sd_journal_get_data`, `enumerate_data`, `restart_data`, `next`, `previous`), and `set_data_threshold` is not among them, but the documentation does not promise it stays that way. Before the crate supports a new systemd version, its `sd_journal_set_data_threshold` must be read again; if it ever does more than store the number, `field_whole()` has to copy the value or restore the threshold later (at the start of the next read). The same note is in the `SAFETY` comment of `RawJournal::get_data_whole`.
 
 ### Example
 
@@ -357,7 +370,7 @@ Tokio's own I/O types solve this with a per-task budget. The stream will take pa
 - Errors from the user's closure (including failed field reads) are passed through as the stream item.
 - After an error the stream continues with the next entry, as long as the read position moved. A read error that happens again at the same position, with no entry in between, is yielded and then ends the stream (D12). This covers errors that cannot go away by retrying at the same place, such as `-ECHILD` after `fork()` or polling `follow()` without a Tokio runtime. Otherwise the user stops by breaking out of the loop.
 - libsystemd hides some corruption completely; this library cannot report what libsystemd does not. See 6.4.
-- Damaged data could in principle crash libsystemd itself (SIGSEGV, or `abort()` from an internal assertion); Rust cannot catch that. None of the checks in section 6 has produced such a crash, and the corruption tests (PLAN.md 5.6) watch for it in child processes.
+- Damaged data could in principle crash libsystemd itself (SIGSEGV, or `abort()` from an internal assertion); Rust cannot catch that. The corruption tests (PLAN.md 5.6) watch for it in child processes. One such crash is known and approved: systemd 245 dies with SIGSEGV when a journal file's `data_hash_table_size` header field is `u64::MAX` and a match is set (6.20). It is the only entry of `KNOWN_LIBSYSTEMD_CRASHES`, and it applies to 245 only.
 - A journal file that is truncated *while* it is being read raises SIGBUS on systemd 245 and 261 (6.14). libsystemd's reader does not handle that, and neither can this library. Files already truncated when opened are handled: they return no entries, without an error.
 
 ### 4.7 Permissions (documentation)
@@ -406,13 +419,14 @@ Reads on entry 5 when its `MESSAGE` data object is damaged (check V8):
 | Call | 245 | 255, 261 |
 |------|-----|----------|
 | `sd_journal_get_data("MESSAGE")` | `-EBADMSG` | **`-ENOENT`** |
-| `sd_journal_get_realtime_usec` | **`-EBADMSG`** | OK |
-| `sd_journal_get_monotonic_usec`, `sd_journal_get_cursor` | OK | OK |
+| `sd_journal_get_realtime_usec`, `sd_journal_get_monotonic_usec`, `sd_journal_get_cursor` | OK | OK |
 | `sd_journal_enumerate_data` | 2 fields, then `-EBADMSG` | 3 of 4 fields, then the end: the damaged field is **silently skipped** |
+
+The first version of V8 recorded `-EBADMSG` for `sd_journal_get_realtime_usec` on 245. That was a defect in the check, not in libsystemd: `verification/v08_damaged.c` printed five results through `rv()`, which rotates through four buffers, so the "realtime" column showed the `enumerate_data` result. Fixed and re-recorded: the timestamp, the monotonic time and the cursor of the entry are read fine on all three versions. Also on 245: `sd_journal_get_data` walks an entry's data objects in order, so a field stored *after* the damaged one (`PRIORITY` in the fixture entry) is unreadable too (`-EBADMSG`), while on 255 and later it reads normally.
 
 Consequences:
 - libsystemd never reports a damaged entry from `sd_journal_next`. It skips the entry, or, with a filter active, may silently stop reading that file early. The library cannot detect or report either case.
-- On 245, damaged fields are reported, as errors from `field()`, `for_each_field()`, and even `realtime_usec()`. On 255 and later a damaged field is indistinguishable from a missing one: `field()` gives `Ok(None)`, and `for_each_field()` leaves it out.
+- On 245, damaged fields are reported, as errors from `field()` and `for_each_field()` (`realtime_usec()`, `monotonic_usec()` and `cursor()` still work), and so are fields stored after the damaged one. On 255 and later a damaged field is indistinguishable from a missing one: `field()` gives `Ok(None)`, and `for_each_field()` leaves it out.
 - The "return the error, then continue" behaviour (D12, 4.6) therefore applies to errors libsystemd actually returns: field reads, cursor and timestamp reads, and errors from `sd_journal_next` or `sd_journal_process` in other situations (6.15).
 
 ### 6.5 Starting at the tail (V1)
@@ -549,6 +563,11 @@ Mechanism, read in the source of v245 and v255 (v261 was only measured):
 - `sd_journal_process()` drains the inotify queue and sets `last_process_usec`; it does not reset `last_n_entries` or `location_type`. A seek does (`sd_journal_seek_cursor` to the last returned entry, then `next()` returns that entry and then the missing one; tried in C).
 
 Consequence: `follow()` re-seeks once after a wake-up that finds nothing (4.3b). Without that, the last entry of a burst that is read while it is written can be held back for as long as the file receives nothing else (`tests/follow.rs` has a deterministic regression test: it sets the count of entries of one data object in a fixture file one too low, which is the state the race leaves, lets the stream read and find nothing, and puts the count right; the entry then arrives only with the re-seek, on 245, 255 and the newest version. The tests that read a burst while journald writes are exposed to the race only by chance). The upstream report is a draft and has not been filed.
+
+### 6.20 A damaged header can crash 245 (found by the fuzz run)
+With the 8 bytes at file offset 112 (`data_hash_table_size` in the header) set to `0xFF…FF` (or `0xFF…F0`), systemd **245** dies with SIGSEGV in the first `sd_journal_next` after a match was added (`sd_journal_add_match`): it reads a wild address. Without a match the same file reads all its entries. 255 and 261 do not crash (they return no entries with the match). Values with the top bit clear (0, 4096, `0x100000000`, `0x7FFFFFFFFFFFFFFF`) do not crash 245, and the other hash-table fields (offsets 104, 120, 128) do not either. Valgrind 3.15 on 245 reports an invalid read of size 8 inside libsystemd. The source of 245 was not read; the dependence on the top bit suggests a hash-table slot computed from `data_hash_table_size` without a check against the file, but that is a guess. The library never parses the file, so it cannot guard against this, exactly as with the SIGBUS of 6.14.
+
+Handling: `a_data_hash_table_size_of_u64_max_does_not_crash_libsystemd` (`tests/corrupt.rs`) is the dedicated reproducer. The owner approved one `KNOWN_LIBSYSTEMD_CRASHES` entry for it, for systemd 245 and signal 11 only (also in the approved list of `tests/standards.rs`), so on 255 and later a crash in that test still fails. The fuzz generator never touches bytes 112 to 119 (about 0.3 % of the seeds crashed 245 before that). With this exclusion 20 000 cases on 245 gave no crash, panic or timeout. The crate documentation gets a sentence about it in phase 5.
 
 ## 7. Testing
 - Development host is macOS; the crate is Linux-only (`#[cfg(target_os = "linux")]`). Tests run in Linux containers and in Linux CI, on systemd 245, 255 and the newest Ubuntu release (PLAN.md section 3).

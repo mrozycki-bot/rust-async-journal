@@ -51,7 +51,7 @@ These rules apply to all Rust code in this repository: the library, unit and int
   - changing the expected value to match what the code does;
   - raising a timeout until it passes;
   - re-running a failing test until it passes;
-  - adding a case to the corruption test's list of known libsystemd crashes, or an entry to the Valgrind suppression file (both start empty, and `just check` compares them with the approved list).
+  - adding a case to the corruption test's list of known libsystemd crashes, or an entry to the Valgrind suppression file (the suppression file starts empty; the crash list has one approved entry, the SIGSEGV of systemd 245 with a huge `data_hash_table_size`, DESIGN.md 6.20; `just check` compares both with the approved lists).
 
   Instead, report the failure and its cause, and ask.
 - **When an expectation itself was wrong** (for example, libsystemd behaves differently on some version than DESIGN.md section 6 records), that is a design question. Report it, and change the test only once the owner agrees. Then also update DESIGN.md.

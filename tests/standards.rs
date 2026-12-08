@@ -1242,8 +1242,10 @@ fn rule_10_no_shell_scripts(paths: &[String]) -> Vec<String> {
 
 /// The approved entries of the list of known libsystemd crashes in `tests/corrupt.rs`
 /// (`KNOWN_LIBSYSTEMD_CRASHES`), without whitespace. Adding an entry means changing both
-/// the list and this constant, in a pull request the project owner approves.
-const APPROVED_KNOWN_CRASHES: &str = "";
+/// the list and this constant, in a pull request the project owner approves. The one entry:
+/// the SIGSEGV of systemd 245 with `data_hash_table_size` at `u64::MAX` (for-owner-review.md,
+/// note 72), approved by the owner in chat.
+const APPROVED_KNOWN_CRASHES: &str = r#"KnownCrash{case:"headerdata_hash_table_size=u64::MAX",systemd:245,signal:11,why:"systemd245readsawildaddressinsd_journal_nextwhenamatchissetandtheheaderfielddata_hash_table_sizehasitstopbitset;255andlaterdonotcrash(DESIGN.md6.20)",}"#;
 
 /// The approved Valgrind suppressions (the non-comment lines of every `*.supp` file,
 /// without whitespace). Changing this needs the project owner's approval.
@@ -2450,17 +2452,29 @@ fn rule_10_samples() {
 
 #[test]
 fn rule_11_samples() {
-    let empty_list = "const KNOWN_LIBSYSTEMD_CRASHES: &[(&str, &str)] = &[\n    // none yet\n];\n";
-    assert!(rule_11_approved_lists(Some(empty_list), &[]).is_empty());
+    // The approved list has one entry, so an empty list or any other list is a violation.
+    let empty_list = "const KNOWN_LIBSYSTEMD_CRASHES: &[(&str, &str)] = &[\n    // none\n];\n";
+    assert!(!rule_11_approved_lists(Some(empty_list), &[]).is_empty());
     assert!(rule_11_approved_lists(None, &[]).is_empty());
     let with_entry = "const KNOWN_LIBSYSTEMD_CRASHES: &[(&str, &str)] = &[\n    (\"case\", \"SIGSEGV on 245\"),\n];\n";
     assert!(!rule_11_approved_lists(Some(with_entry), &[]).is_empty());
     assert!(!rule_11_approved_lists(Some("fn main() {}\n"), &[]).is_empty());
     // The shape of the real list: a struct type, with brackets in the type before the `=`.
     let real_empty = "const KNOWN_LIBSYSTEMD_CRASHES: &[KnownCrash] = &[];\n";
-    assert!(rule_11_approved_lists(Some(real_empty), &[]).is_empty());
-    let real_entry = "const KNOWN_LIBSYSTEMD_CRASHES: &[KnownCrash] = &[KnownCrash {\n    case: \"fuzz seed 1\",\n    systemd: 245,\n    signal: 11,\n    why: \"x\",\n}];\n";
-    assert!(!rule_11_approved_lists(Some(real_entry), &[]).is_empty());
+    assert!(!rule_11_approved_lists(Some(real_empty), &[]).is_empty());
+    // The approved entry itself (whitespace and comments do not matter) is accepted.
+    let approved = "// comment\nconst KNOWN_LIBSYSTEMD_CRASHES: &[KnownCrash] = &[KnownCrash {\n    case: \"header data_hash_table_size = u64::MAX\",\n    systemd: 245,\n    signal: 11,\n    why: \"systemd 245 reads a wild address in sd_journal_next when a match is set and the header field data_hash_table_size has its top bit set; 255 and later do not crash (DESIGN.md 6.20)\",\n}];\n";
+    assert!(rule_11_approved_lists(Some(approved), &[]).is_empty());
+    // A second entry, another version, another signal, another case: all rejected.
+    let second = approved.replace("}];", "}, KnownCrash {\n    case: \"fuzz seed 1\",\n    systemd: 245,\n    signal: 11,\n    why: \"x\",\n}];");
+    assert!(!rule_11_approved_lists(Some(&second), &[]).is_empty());
+    for changed in [
+        approved.replace("systemd: 245", "systemd: 255"),
+        approved.replace("signal: 11", "signal: 6"),
+        approved.replace("= u64::MAX", "= 0"),
+    ] {
+        assert!(!rule_11_approved_lists(Some(&changed), &[]).is_empty());
+    }
     let comments_only = source("valgrind.supp", "# nothing\n\n# still nothing\n");
     assert!(rule_11_approved_lists(None, &[comments_only]).is_empty());
     let entry = source(
