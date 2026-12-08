@@ -18,17 +18,49 @@ image version:
         --build-arg BASE={{ if version == "245" { base_245 } else if version == "255" { base_255 } else if version == "latest" { base_latest } else { error("unknown image '" + version + "': use 245, 255 or latest") } }} \
         --file docker/Dockerfile docker > /dev/null
 
-# Run the libsystemd checks in verification/ on every image, or on one (245, 255, latest).
+# After reviewing a change in libsystemd's behaviour, record it with `just verify-update`.
+# Run the libsystemd checks on every image (or one) and fail if results differ from verification/results/.
 verify version="all":
+    just _verify-run "{{ version }}" check
+
+# Run the checks like `verify`, then record the results as the new expected results.
+verify-update version="all":
+    just _verify-run "{{ version }}" update
+
+# On the host: run the checks; mode `check` compares, mode `update` records.
+_verify-run version mode:
     #!/usr/bin/env bash
     set -euo pipefail
     if [ "{{ version }}" = all ]; then versions="245 255 latest"; else versions="{{ version }}"; fi
+    results="{{ justfile_directory() }}/verification/results"
+    out=$(mktemp -d)
+    trap 'rm -rf "$out"' EXIT
+    # Removes what differs between two runs of identical behaviour: random machine,
+    # boot and file IDs (32 hex digits), archive file names, Valgrind's process IDs,
+    # and the CPU architecture.
+    normalize() {
+        sed -E -e 's/[0-9a-f]{32}/<id>/g' -e 's/system@[^ ]*\.journal/system@<archive>.journal/g' \
+            -e 's/==[0-9]+==/==<pid>==/g' -e 's/, (aarch64|x86_64)$/, <arch>/'
+    }
+    changed=0
+    record() {
+        normalize < "$out/$1.txt" > "$out/$1.normalized"
+        if [ "{{ mode }}" = update ]; then
+            cp "$out/$1.normalized" "$results/expected-$1.txt"
+            echo "recorded $results/expected-$1.txt"
+        elif ! diff -u "$results/expected-$1.txt" "$out/$1.normalized"; then
+            echo "!!!!!!!! $1: the results differ from verification/results/expected-$1.txt" >&2
+            changed=1
+        fi
+    }
     for v in $versions; do
         just image "$v"
         echo "################ image $v"
         # /run is a tmpfs, as on a real system: journald refuses to delete its runtime
         # journal from a disk file system, and would then never move to /var/log/journal.
-        docker run --rm --tmpfs /run --volume "{{ justfile_directory() }}":/src:ro "async-journal:$v" just _verify
+        docker run --rm --tmpfs /run --volume "{{ justfile_directory() }}":/src:ro "async-journal:$v" just _verify \
+            | tee "$out/$v.txt"
+        record "$v"
     done
     if [ "{{ version }}" = all ]; then
         # V19, cross-version: an XZ-compressed journal (as a backup from another system
@@ -40,10 +72,18 @@ verify version="all":
         docker volume rm --force "$vol" > /dev/null
         docker volume create "$vol" > /dev/null
         docker run --rm --volume "$vol":/xz --volume "{{ justfile_directory() }}":/src:ro async-journal:255 bash -c \
-            'gcc -Wall -Wextra -Werror -o /tmp/v19 verification/v19_large.c $(pkg-config --cflags --libs libsystemd) && SYSTEMD_JOURNAL_COMPRESS=XZ SYSTEMD_JOURNAL_COMPACT=0 SYSTEMD_JOURNAL_KEYED_HASH=0 /tmp/v19 write yes /xz/files && chmod -R a+rX /xz'
+            'gcc -Wall -Wextra -Werror -o /tmp/v19 verification/v19_large.c $(pkg-config --cflags --libs libsystemd) && SYSTEMD_JOURNAL_COMPRESS=XZ SYSTEMD_JOURNAL_COMPACT=0 SYSTEMD_JOURNAL_KEYED_HASH=0 /tmp/v19 write yes /xz/files && chmod -R a+rX /xz' \
+            | tee "$out/cross-xz.txt"
         docker run --rm --volume "$vol":/xz:ro --volume "{{ justfile_directory() }}":/src:ro async-journal:245 bash -c \
-            'gcc -Wall -Wextra -Werror -o /tmp/v19 verification/v19_large.c $(pkg-config --cflags --libs libsystemd) && /tmp/v19 read /xz/files'
+            'gcc -Wall -Wextra -Werror -o /tmp/v19 verification/v19_large.c $(pkg-config --cflags --libs libsystemd) && /tmp/v19 read /xz/files' \
+            | tee -a "$out/cross-xz.txt"
         docker volume rm "$vol" > /dev/null
+        record cross-xz
+    fi
+    if [ "$changed" = 1 ]; then
+        echo "libsystemd behaved differently from the recorded results (diffs above)." >&2
+        echo "If the change is expected, update DESIGN.md section 6 and run: just verify-update" >&2
+        exit 1
     fi
 
 # Inside a container: compile and run every check in verification/.
@@ -104,7 +144,7 @@ _verify:
     echo "== V5 journald in the container"
     just _start-journald
     mid=$(cat /etc/machine-id)
-    ls -la /run/systemd/ | grep journal || true
+    echo "sockets: $(cd /run/systemd && ls -d journal* | tr '\n' ' ')"
     "$bin/native_send" /run/systemd/journal/socket 3 MESSAGE=v5-default TEST_ID=v5
     "$bin/native_send" /run/systemd/journal.ns1/socket 3 MESSAGE=v5-ns1 TEST_ID=v5
     sleep 1
@@ -114,14 +154,23 @@ _verify:
     "$bin/native_send" /run/systemd/journal/socket 20000 MESSAGE=v5-rate TEST_ID=v5rate
     sleep 2
     "$bin/v05_count" - system TEST_ID=v5rate
-    echo "-- rotation of ns1 by SIGUSR2"
-    before=$(ls /var/log/journal/$mid.ns1/ | wc -l)
-    kill -USR2 "$(cat /run/async-journal-test/ns1.pid)"
-    for _ in $(seq 50); do [ "$(ls /var/log/journal/$mid.ns1/ | wc -l)" -gt "$before" ] && break; sleep 0.1; done
-    echo "files before: $before, after: $(ls /var/log/journal/$mid.ns1/ | wc -l)"; ls /var/log/journal/$mid.ns1/
-    "$bin/native_send" /run/systemd/journal.ns1/socket 2 MESSAGE=v5-after-rotation TEST_ID=v5rot
-    sleep 1
-    "$bin/v05_count" ns1 system TEST_ID=v5rot
+    echo "-- rotation of every namespace by SIGUSR2"
+    for ns in default ns1 rot1 rot2 rot3; do
+        if [ "$ns" = default ]; then
+            dir=/var/log/journal/$mid; socket=/run/systemd/journal/socket; open=-
+        else
+            dir=/var/log/journal/$mid.$ns; socket=/run/systemd/journal.$ns/socket; open=$ns
+        fi
+        archived() { ls "$dir" | grep -c '^system@.*\.journal$' || true; }
+        before=$(archived)
+        kill -USR2 "$(cat /run/async-journal-test/$ns.pid)"
+        for _ in $(seq 50); do [ "$(archived)" -gt "$before" ] && break; sleep 0.1; done
+        after=$(archived)
+        "$bin/native_send" "$socket" 2 MESSAGE=v5-after-rotation "TEST_ID=v5rot-$ns" > /dev/null
+        sleep 1
+        printf '%-8s archived files before %s, after %s; after rotation: ' "$ns" "$before" "$after"
+        "$bin/v05_count" "$open" system "TEST_ID=v5rot-$ns"
+    done
     echo "-- ownership after systemd-tmpfiles:"
     stat -c '%n %U:%G %a' /var/log/journal /var/log/journal/$mid /var/log/journal/$mid/system.journal
     getfacl -p /var/log/journal/$mid/system.journal 2>/dev/null | grep -v '^#' || echo "(getfacl not installed)"
@@ -134,13 +183,17 @@ _verify:
     strace -f -o /dev/null /bin/true; echo "strace exit $?"
     set -e
 
-    echo "== V3 Namespace names";            "$bin/v03_namespace"
+    echo "== V3 Namespace names"
+    "$bin/native_send" /run/systemd/journal/socket 1 MESSAGE=v3-default TEST_ID=v3 > /dev/null
+    "$bin/native_send" /run/systemd/journal.ns1/socket 1 MESSAGE=v3-ns1 TEST_ID=v3 > /dev/null
+    sleep 1
+    "$bin/v03_namespace" TEST_ID=v3
 
     echo "== V6 Permissions"
     "$bin/native_send" /run/systemd/journal/socket 2 MESSAGE=v6-root TEST_ID=v6root
     setpriv --reuid=tester --regid=tester --clear-groups "$bin/native_send" /run/systemd/journal/socket 2 MESSAGE=v6-tester TEST_ID=v6tester
     sleep 1
-    echo "-- journal files:"; ls -la /var/log/journal/$mid/
+    echo "-- journal files: $(ls /var/log/journal/$mid/ | sed -E 's/^system@.*\.journal$/system@<archive>.journal/' | tr '\n' ' ')"
     for groups in --clear-groups --groups=systemd-journal; do
         for flags in system local user; do
             for id in v6root v6tester; do

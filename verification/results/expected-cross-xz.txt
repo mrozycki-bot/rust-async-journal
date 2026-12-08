@@ -1,0 +1,9 @@
+wrote /xz/files/large.journal
+file flags: XZ
+get_data_threshold -> 0, default 65536
+data    1024: default -> 0,    1024 bytes      , enumerate    1024; threshold 0 -> 0,    1024 bytes whole
+data   65535: default -> 0,   65535 bytes      , enumerate   65535; threshold 0 -> 0,   65535 bytes whole
+data   65536: default -> 0,   65536 bytes      , enumerate   65536; threshold 0 -> 0,   65536 bytes whole
+data   65537: default -> 0,   65536 bytes CUT, enumerate   65536; threshold 0 -> 0,   65537 bytes whole
+data  102400: default -> 0,   65536 bytes CUT, enumerate   65536; threshold 0 -> 0,  102400 bytes whole
+data 1048576: default -> 0,   65536 bytes CUT, enumerate   65536; threshold 0 -> 0, 1048576 bytes whole

@@ -204,7 +204,7 @@ impl FieldRef<'_> {
 
 ### Field names
 
-A valid name is 1 to 64 bytes of `A`–`Z`, `0`–`9` and `_`, does not start with a digit, and does not start with `__`. This is the rule journald applies when it writes fields. libsystemd's reader is slightly looser: on 245 and 255 it rejects lowercase names and names starting with `__` (both `sd_journal_add_match` and `sd_journal_get_data`), but accepts a leading digit. So the library's rule is stricter, never looser. The length limit is still to be confirmed (PLAN.md, check V2).
+A valid name is 1 to 64 bytes of `A`–`Z`, `0`–`9` and `_`, does not start with a digit, and does not start with `__`. This is the rule journald applies when it writes fields. libsystemd's reader is looser (6.6, the same on 245, 255 and 261): it rejects lowercase names and names starting with `__` (both `sd_journal_add_match` and `sd_journal_get_data`), but accepts a leading digit and has no length limit. So the library's rule is stricter, never looser.
 
 There are three ways to get a `FieldName`:
 
@@ -365,7 +365,7 @@ Providing access is the responsibility of the application and whoever deploys or
 
 ## 6. Verified libsystemd behaviour
 
-Checked on systemd **245** (Ubuntu 20.04, the minimum), **255** (Ubuntu 24.04) and **261** (Ubuntu 26.10, the newest release), with small C programs in [`verification/`](verification/) run by `just verify` in the test images (`docker/Dockerfile`). Fixtures are written by `systemd-journal-remote`. The output of the last full run is in [`verification/results/just-verify-aarch64.txt`](verification/results/just-verify-aarch64.txt) (aarch64, December 2026). Results are the same on all three versions unless a version is named. Where a statement comes from reading libsystemd's source (tags v245 and v255) rather than from a check, it says so. Section numbers 6.5 onwards name the check (V1 to V19, PLAN.md 1.1) they come from.
+Checked on systemd **245** (Ubuntu 20.04, the minimum), **255** (Ubuntu 24.04) and **261** (Ubuntu 26.10, the newest release), with small C programs in [`verification/`](verification/) run by `just verify` in the test images (`docker/Dockerfile`). Fixtures are written by `systemd-journal-remote`. The results are recorded in [`verification/results/`](verification/results/) (`expected-<image>.txt`, with random IDs, process IDs and the architecture removed), and `just verify` fails whenever a run differs from them, so a change in libsystemd's behaviour cannot pass unnoticed. **All results so far come from aarch64** (December 2026); the CI `verify` job runs the same checks on x86_64 from phase 1 (PLAN.md 3.6), and any difference there will be recorded here. Results are the same on all three versions unless a version is named. Where a statement comes from reading libsystemd's source (tags v245 and v255) rather than from a check, it says so. Section numbers 6.5 onwards name the check (V1 to V20, PLAN.md 1.1) they come from.
 
 ### 6.1 Namespace subfolders
 `sd_journal_open_directory` on a parent folder reads `<parent>/<machine-id>/` but **not** `<parent>/<machine-id>.<namespace>/`. Pointing it directly at the namespace folder reads that namespace.
@@ -448,7 +448,7 @@ journald runs in an unprivileged container without systemd as PID 1, for the def
 - `/run` must be a tmpfs, as on a real system. Otherwise journald refuses to delete its runtime journal from a disk file system ("we can't allow that") and keeps writing there.
 - The default namespace starts in `/run/log/journal` and moves to `/var/log/journal` only when asked to flush; the harness sends SIGUSR1, which `systemd-journal-flush.service` would do on a real system. Named namespaces write to `/var` directly.
 
-Then: entries sent to the native sockets appear; 20 000 entries sent at once all arrive with `RateLimitIntervalSec=0`; SIGUSR2 rotates (an archived `system@….journal` appears, and new entries go to a new file); `systemd-tmpfiles --create --prefix /var/log/journal` gives the folders the `systemd-journal` group (mode 2755, files 640 plus ACLs). strace works without extra capabilities. Valgrind's `--track-fds=yes` reports an fd left open, but only Valgrind 3.27 (in the 261 image) turns that into a failing exit code with `--error-exitcode`; 3.15 and 3.22 exit 0.
+Then: entries sent to the native sockets appear; 20 000 entries sent at once all arrive with `RateLimitIntervalSec=0`; SIGUSR2 rotates every instance, the default namespace, `ns1` and `rot1` to `rot3` (each gets an archived `system@….journal`, and entries sent afterwards are all read back); `systemd-tmpfiles --create --prefix /var/log/journal` gives the folders the `systemd-journal` group (mode 2755, files 640 plus ACLs). strace works without extra capabilities. Valgrind's `--track-fds=yes` reports an fd left open, but only Valgrind 3.27 (in the 261 image) turns that into a failing exit code with `--error-exitcode`; 3.15 and 3.22 exit 0.
 
 ### 6.10 Permissions (V6)
 Entries were written by root and by an unprivileged user, then counted as that user.

@@ -32,7 +32,7 @@ Checking the design against tokio 1.47.1 source, the libsystemd 245 headers, and
 | B2 | Journal files written by systemd >= 252 use the "compact" format by default, which systemd 245 cannot read. Fixture files must therefore be generated inside each test container at test time, never committed as binary files. |
 | B3 | Calling `add_filter` twice combines the matches as if they were one `Filter`: `add_filter(unit(a))` followed by `add_filter(unit(b))` means `a OR b`. Documented on `add_filter` and tested. |
 | B4 | Damaged journal data can crash libsystemd itself (SIGSEGV, or an `abort()` from an internal assertion). Rust cannot catch that. The corruption tests therefore run each damaged file in a child process, and tell a Rust panic (exit code 101) apart from a signal (see 5.6). |
-| B5 | A journal file that is truncated *while it is mapped* raises SIGBUS in any process reading it; libsystemd's reader API does not handle that. This is out of scope and is documented. Files that are already truncated when they are opened are tested. |
+| B5 | A journal file that is truncated *while it is mapped* can raise SIGBUS in a process reading it: it did on 245 and 261, while on 255 the reader just found no further entries (DESIGN.md 6.14). libsystemd's reader API does not handle that. This is out of scope and is documented. Files that are already truncated when they are opened are tested. |
 | B6 | Each `Journal` owns one inotify instance (`sd_journal_get_fd` is called in the constructor). Linux limits inotify instances per user (`fs.inotify.max_user_instances`, often 128). Documented, including that `entries()`-only use (for example reading backups) pays for an inotify instance too. If `sd_journal_get_fd` fails in the constructor (for example because the limit is reached), `open_system`/`open_directory` close the handle and return that error. Each `follow()` stream also holds one more fd, the duplicate its watch owns (A9). Inside the test containers root shares the host's limit, so `just _ci` fails early, with an explanation, when `max_user_instances` is below 512 (3.2). |
 
 Already settled while planning, so no change is needed: the API shape `entries<T, F>(self, f: F) -> Entries<F>` with `impl<T, F> Stream for Entries<F> where F: FnMut(&mut EntryRef<'_>) -> Result<T>` compiles (no E0207), the design's example closure compiles, and the two compile-time guarantees from 4.1 hold (holding two `FieldRef`s gives E0499; returning a `FieldRef` from the closure is a lifetime error). The `SD_JOURNAL_*` flag values in the 245 header are bits 0 to 6 as expected. Tokio's MSRV for 1.47 is 1.70.
@@ -196,7 +196,8 @@ Every automated check runs through a `just` recipe; there are no standalone shel
 | `just lock` | host | Regenerates `Cargo.lock` for Rust 1.74 (`CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=fallback`). |
 | `just msrv` | host | `cargo +1.74 check --all-targets` with `-D warnings` in the 245 image (3.6). |
 | `just fuzz [cases]` | host | The corruption fuzz test (5.6) with the given number of cases (default 20 000). |
-| `just verify` | host | The libsystemd checks in `verification/` on every image (phase 0). |
+| `just verify [image]` | host | The libsystemd checks in `verification/` on every image, or one (phase 0). Compares each image's output, after removing random IDs, process IDs and the architecture, with `verification/results/expected-<image>.txt`, and fails on any difference. |
+| `just verify-update [image]` | host | Runs the same checks and records their output as the new expected results; used only after a reviewed change in libsystemd's behaviour, together with the matching update of DESIGN.md section 6. |
 | `just fmt` | host | `cargo fmt --all` and `rustfmt --edition 2021 tests/ui/*.rs`. |
 | `just valgrind [cases]` | host | 3.8: the fixture, `follow()` and corruption tests under Valgrind in the `latest` image; the corruption fuzz test with the given number of seeds (default 300). |
 | `just fd-trace` | host | Runs only `tests/fd_trace.rs` (5.16), in the 255 image. A shortcut while working: `just test` runs it on every image. |
@@ -246,11 +247,12 @@ Phase 1 adds two workflow files. `.github/workflows/ci.yml` checks every standar
 | `test` (matrix `245`, `255`, `latest`) | `just test <image>` | 5: every test, including the ones that need the test container and the fd trace of 5.16, on each systemd version. Each image also runs `just _check`, so the standards hold on every image, not only on 255. `fail-fast: false`, so one failing image doesn't hide the results of the others. |
 | `asan` | `just asan` | 5: fixture and corruption tests under AddressSanitizer, on the nightly toolchain pinned in the 255 image (`nightly-YYYY-MM-DD`, chosen in phase 1). Catches use of libsystemd pointers after they became invalid (4.1). |
 | `valgrind` | `just valgrind` | 5 (3.8). |
+| `verify` | `just verify` | DESIGN.md section 6 still describes libsystemd's behaviour, on x86_64 too (phase 0's results come from aarch64). A difference between the architectures is a finding to report to the project owner, not something to record silently. |
 | `workflows` | `just ci-lint` | 6: `actionlint` (pinned Docker image) checks the workflow files themselves. |
 | `ci-ok` | `just ci-ok '<results>'` | Needs every job above and runs even if some failed (`if: always()`). The recipe gets the jobs' results (`toJSON(needs)`) and fails unless all of them are `success`. A skipped or cancelled job counts as a failure. This is the one check that branch protection requires, so adding a job later doesn't mean changing repository settings. |
 
 **When each job is added.** A job is added in the phase whose code it tests, so it never passes by testing nothing:
-- phase 1: `standards`, `msrv`, `test`, `workflows`, `ci-ok`, and the nightly `latest-deps`;
+- phase 1: `standards`, `msrv`, `test`, `verify`, `workflows`, `ci-ok`, and the nightly `latest-deps`;
 - phase 2: `asan` and `valgrind`, over 5.2 to 5.4; phase 3 extends `valgrind` to 5.9 and 5.13; phase 4 extends both to 5.6;
 - phase 4: the nightly `fuzz-long`.
 
