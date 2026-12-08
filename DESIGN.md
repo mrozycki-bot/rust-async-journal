@@ -31,7 +31,7 @@ Status: design agreed, not implemented yet. Section 6 records libsystemd behavio
 | D12 | Errors | Every error libsystemd reports is returned as an `Err` item. The stream continues only if the read position moved: if a read error (from `sd_journal_next`, `sd_journal_process`, the tail step, or creating the watch) happens again at the same position, with no entry in between, the stream yields it and ends. The position is the cursor of the current entry, or "no current entry"; it is only computed after an error. Errors from the user's closure, including failed field reads, never end the stream. Otherwise the user decides whether to stop. See 4.6, and 6.4 for what libsystemd does and does not report. |
 | D13 | Namespaces | Supported through `sd_journal_open_namespace` (v245). |
 | D14 | FFI bindings | Custom hand-written `extern "C"` bindings for only the functions used. No third-party bindings crate. All `unsafe` code in the library is confined to the bindings module `src/sys/` (libsystemd, plus libc `free` and `clock_gettime`, plus `BorrowedFd::borrow_raw` and tokio's `AsyncFd::register_with_interest` for watching a duplicate of libsystemd's fd), which exposes only safe items; the rest of the crate has `deny(unsafe_code)`. See CONTRIBUTING.md. |
-| D15 | Data threshold | **Open.** With libsystemd's default threshold (64 KiB), compressed field values longer than that come back cut short, which breaks requirement 6; journald compresses large fields by default. Decision pending, informed by PLAN.md check V19. |
+| D15 | Large values | libsystemd's data threshold stays at its default (64 KiB), so reading a field never decompresses more than that by itself. Every value reports whether it may have been cut short (`FieldRef::may_be_truncated`), and the caller decides whether to read that field whole (`EntryRef::field_whole`, threshold 0 for that one read). Whether a field is compressed cannot be known: libsystemd's API doesn't expose it. See "Large values" in section 3. |
 | D16 | Permissions | Not handled in code. Getting access to the journal (root, or membership in `systemd-journal`/`adm`) is the responsibility of the application and its developer or user. Documented prominently (see 4.7). |
 | D17 | Cooperative scheduling | Streams take part in Tokio's per-task budget through `tokio::task::coop::poll_proceed`, so long backlogs don't starve other tasks (see 4.5). |
 | D18 | Field names | A `FieldName` type that cannot be changed once built. Names written in code are checked at compile time by the `field_name!` macro (or are predefined constants), at no run-time cost. Names read from an entry are taken as valid and not checked. Names known only at run time go through `FieldName::new`, which checks them; this is the fallback, not the intended use. See "Field names" in section 3. |
@@ -156,15 +156,21 @@ impl EntryRef<'_> {
     pub fn cursor(&self) -> Result<String>;
     /// First value of the field. Takes &mut self: only one field borrow can exist at a time.
     pub fn field(&mut self, name: FieldName<'_>) -> Result<Option<FieldRef<'_>>>;
+    /// Like field(), but reads the value whole however long it is: sets libsystemd's
+    /// data threshold to 0 for this one read, then restores it. See "Large values".
+    pub fn field_whole(&mut self, name: FieldName<'_>) -> Result<Option<FieldRef<'_>>>;
     /// Every field, including repeated ones: (name, value). The names are not checked
     /// and are valid only inside the callback.
-    pub fn for_each_field(&mut self, f: impl FnMut(FieldName<'_>, &[u8])) -> Result<()>;
+    pub fn for_each_field(&mut self, f: impl FnMut(FieldName<'_>, FieldRef<'_>)) -> Result<()>;
 }
 
-pub struct FieldRef<'e> { /* &'e [u8] */ }
+pub struct FieldRef<'e> { /* &'e [u8], and the threshold it was read with */ }
 impl FieldRef<'_> {
     /// Raw value bytes (without the "NAME=" prefix). Not guaranteed UTF-8.
     pub fn value(&self) -> &[u8];
+    /// true if the value may have been cut short by libsystemd's data threshold;
+    /// false means the value is certainly complete. See "Large values".
+    pub fn may_be_truncated(&self) -> bool;
 }
 ```
 
@@ -204,6 +210,26 @@ pub mod __private {
 ```
 
 The `panic!` in `new_static` is the only exception to the library's no-panic rule, so it needs the explicit `#[allow(clippy::panic)]` and a comment saying why. It fires as a compile error inside the macro's `const` item. At run time it can only fire if someone calls the hidden function directly with a bad name, never because of journal data. A prototype (built with rustc 1.100) confirmed that an invalid name, a byte string and a non-literal are all rejected at compile time. The macro uses a `const` item rather than an inline `const { }` block, which would need Rust 1.79. The whole pattern, including the compile error for an invalid name, was also verified on Rust 1.70, and on 1.74, the crate's minimum (PLAN.md section 0).
+
+### Large values
+
+libsystemd decompresses a compressed field only up to a size threshold, 64 KiB by default (`sd_journal_set_data_threshold`), and returns the value cut short there. journald compresses large fields by default, so a long `MESSAGE` from a live journal can be affected. Uncompressed values are never cut: libsystemd returns them straight from the mapped file.
+
+The library leaves the threshold at libsystemd's default (it reads the actual value with `sd_journal_get_data_threshold` when the journal is opened) and lets the caller decide, per field:
+
+```rust
+if let Some(msg) = entry.field(FieldName::MESSAGE)? {
+    if msg.may_be_truncated() {
+        // Decompresses the whole value, however long. Copy it out if you need to keep it.
+        let whole = entry.field_whole(FieldName::MESSAGE)?;
+    }
+}
+```
+
+- `may_be_truncated()` is `true` when the data libsystemd returned (`NAME=value`) is at least as long as the threshold, and `false` otherwise. `false` is a guarantee that the value is complete. `true` only means "possibly": libsystemd's API does not say whether a field is compressed, so a long uncompressed value reports `true` too. Re-reading such a value with `field_whole()` is cheap, since nothing needs decompressing. This rule is sound only if libsystemd never cuts a value below the threshold; PLAN.md check V19 confirms that on every supported version and compression algorithm before it is implemented.
+- `field_whole()` sets the threshold to 0, reads the field, and sets the threshold back. The whole value is decompressed into libsystemd's internal buffer and returned borrowed, like any other value; copying it into a buffer of the caller's own is the caller's choice. libsystemd cannot decompress into a buffer the caller provides. If setting the threshold fails, the error is returned.
+- `for_each_field` passes each value as a `FieldRef`, so the flag is there too. A value found to be possibly cut short can be read whole afterwards with `field_whole()`, once the callback has returned.
+- A value read with `field_whole()` reports `may_be_truncated() == false`.
 
 ### Example
 
@@ -258,7 +284,7 @@ async fn main() -> async_journal::Result<()> {
 
 ### 4.1 Copying
 - The library makes no copies of journal data. All copies happen in the user's closure. The one exception is small: a field name taken from an entry (or built with `FieldName::new`) is copied, at most 64 bytes on the stack, when it is passed to `field()`, because libsystemd needs a zero-terminated name (see "Field names" in section 3).
-- Unavoidable copies made by libsystemd itself: compressed fields (XZ/LZ4/ZSTD) are decompressed into libsystemd's internal buffer, and `cursor()` strings are allocated by libsystemd.
+- Unavoidable copies made by libsystemd itself: compressed fields (XZ/LZ4/ZSTD) are decompressed into libsystemd's internal buffer (up to the data threshold, or whole with `field_whole()`; see "Large values" in section 3), and `cursor()` strings are allocated by libsystemd.
 - Data returned by `sd_journal_get_data` is valid only until the next `get_data`/`enumerate_data` call or until the read position moves. The API enforces this at compile time: `field()` takes `&mut self` and the borrow cannot escape the closure.
 
 ### 4.2 Stream ownership and threads
