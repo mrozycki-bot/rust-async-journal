@@ -1,5 +1,4 @@
-//! Cooperative scheduling and running without Tokio (PLAN.md 5.7), except the case that
-//! polls `follow()` without a runtime (phase 3).
+//! Cooperative scheduling and running without Tokio (PLAN.md 5.7).
 
 #[macro_use]
 mod common;
@@ -7,8 +6,9 @@ mod common;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use async_journal::Journal;
+use async_journal::{Error, Journal};
 use common::{message_of, standard_dir, standard_where, with_long_timeout, FIRST_USEC};
+use futures::stream::FusedStream;
 use futures::{FutureExt, StreamExt};
 
 const COUNT: u64 = 1_000;
@@ -120,4 +120,61 @@ fn a_stream_is_read_completely_by_an_executor_that_is_not_tokio() {
     let read: Vec<_> = futures::executor::block_on(stream.collect::<Vec<_>>());
     let read: Vec<String> = read.into_iter().map(Result::unwrap).collect();
     assert_eq!(read, standard_where("block-on", 300, |_| true));
+}
+
+#[test]
+fn follow_polled_without_a_tokio_runtime_gives_two_errors_and_ends() {
+    // PLAN.md A5 and A10, on an empty folder: the stream has to wait at once, which needs
+    // the reactor of a Tokio runtime. With none, it yields `InvalidArgument` instead of
+    // panicking, and the error rule ends it after the second one.
+    assert!(tokio::runtime::Handle::try_current().is_err());
+    let dir = tempfile::tempdir().unwrap();
+    let mut stream = Journal::open_directory(dir.path())
+        .unwrap()
+        .follow(message_of);
+    futures::executor::block_on(async {
+        for poll in 1..=2 {
+            let item = stream.next().await;
+            assert!(!stream.is_terminated() || poll == 2, "after error {poll}");
+            match item {
+                Some(Err(Error::InvalidArgument {
+                    what: "runtime", ..
+                })) => {}
+                other => panic!("poll {poll}: {other:?}"),
+            }
+        }
+        assert!(stream.is_terminated());
+        assert!(stream.next().await.is_none());
+        assert!(stream.next().await.is_none());
+    });
+}
+
+#[test]
+#[ignore = "needs the test container; run just test"]
+fn follow_without_a_tokio_runtime_still_returns_the_entries_that_are_there() {
+    // It only needs the reactor when it has to wait: a backlog is read by any executor.
+    let dir = standard_dir("backlog", 5, FIRST_USEC);
+    let mut stream = Journal::open_directory(dir.path())
+        .unwrap()
+        .follow(message_of);
+    let first_five: Vec<_> = futures::executor::block_on(async {
+        let mut out = Vec::new();
+        for _ in 0..5 {
+            out.push(stream.next().await.unwrap().unwrap());
+        }
+        out
+    });
+    assert_eq!(first_five, standard_where("backlog", 5, |_| true));
+    // The sixth poll has to wait, and there is no runtime to wait in.
+    let sixth = futures::executor::block_on(stream.next());
+    assert!(
+        matches!(
+            sixth,
+            Some(Err(Error::InvalidArgument {
+                what: "runtime",
+                ..
+            }))
+        ),
+        "{sixth:?}"
+    );
 }

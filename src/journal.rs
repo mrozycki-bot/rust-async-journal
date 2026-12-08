@@ -9,7 +9,7 @@ use crate::entry::EntryRef;
 use crate::error::{Error, Result};
 use crate::filter::Filter;
 use crate::seek::{BootId, SeekTo};
-use crate::stream::Entries;
+use crate::stream::{Entries, Follow};
 use crate::sys::{self, RawJournal};
 
 /// Which journald instances [`Journal::open_system`] reads.
@@ -305,6 +305,68 @@ impl Journal {
         F: FnMut(&mut EntryRef<'_>) -> Result<T>,
     {
         Entries::new(self, f)
+    }
+
+    /// Like [`entries`](Journal::entries), but the stream never ends on its own: when no
+    /// more entries are available it waits for new ones, and goes on through rotations of
+    /// the journal files. Entries that are added later, to a file that is being written or
+    /// by a new file that appears in the folder, arrive as they are written.
+    ///
+    /// It is cancel-safe in the same way: `next()` can be dropped while it waits (for
+    /// example by `tokio::time::timeout`), and no entry is lost. The stream ends only when
+    /// it is dropped, or, with an `Err` item, after the second of two identical read errors
+    /// at the same position (see "Errors" below). `FusedStream::is_terminated` is `false`
+    /// until then.
+    ///
+    /// Where reading starts is decided by [`seek`](Journal::seek): from the first entry if
+    /// there was no `seek`, and with [`SeekTo::Tail`] from "now", meaning the end of the
+    /// data at the moment of the first poll, after all filters are in place.
+    ///
+    /// # Runtime
+    ///
+    /// The stream must be polled inside a Tokio runtime that has the **IO driver and the
+    /// time driver enabled**: `#[tokio::main]` and `#[tokio::test]` do that, and so does a
+    /// runtime built with `enable_all()`; with the builder it needs `enable_io()` and
+    /// `enable_time()`. The IO driver is needed whenever the stream has to wait. The time
+    /// driver is needed only when libsystemd asks for a wake-up at a deadline, which it does
+    /// only for journal files on a network file system.
+    ///
+    /// Polled with no Tokio runtime at all, the stream does not panic: when it first has
+    /// to wait it yields `Err(`[`Error::InvalidArgument`]`)`, and ends after the second one.
+    /// A runtime that was built without `enable_io()` or `enable_time()` cannot be detected
+    /// without panicking inside Tokio, so that requirement can only be documented here.
+    ///
+    /// # File descriptors
+    ///
+    /// Besides the inotify instance that every `Journal` owns (see the [`Journal`]
+    /// documentation), a `follow()` stream holds one more file descriptor from the first
+    /// time it has to wait: a duplicate of libsystemd's inotify fd, which it registers with
+    /// Tokio's reactor. Both refer to the same inotify instance, so it does not count
+    /// against `fs.inotify.max_user_instances`, but it does count against the process's
+    /// limit of open files. A stream that never has to wait never creates it. It is closed
+    /// when the stream is dropped.
+    ///
+    /// # Errors
+    ///
+    /// As for [`entries`](Journal::entries): every error libsystemd reports is an `Err`
+    /// item, and the stream goes on as long as the read position moved. This includes
+    /// errors from waiting (`sd_journal_process`, creating the watch). A read error that
+    /// happens again at the same position, with no entry in between, is yielded and then
+    /// ends the stream. Errors from `f` never end it.
+    ///
+    /// # Cooperative scheduling
+    ///
+    /// Like `entries()`, it takes part in Tokio's per-task budget.
+    pub fn follow<T, F>(self, f: F) -> Follow<F>
+    where
+        F: FnMut(&mut EntryRef<'_>) -> Result<T>,
+    {
+        Follow::new(self, f)
+    }
+
+    /// The libsystemd handle, for the parts of a stream that wait for changes.
+    pub(crate) fn raw_mut(&mut self) -> &mut RawJournal {
+        &mut self.raw
     }
 
     /// An `EntryRef` for the entry libsystemd is positioned on.

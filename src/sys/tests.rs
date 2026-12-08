@@ -334,6 +334,20 @@ fn cursors_with_a_nul_byte_cannot_be_built_so_they_never_reach_libsystemd() {
 }
 
 #[test]
+fn a_watch_needs_pollin_in_the_event_mask() {
+    use super::watch::require_readable;
+    let pollin = c_int::from(libc::POLLIN);
+    assert_eq!(require_readable(pollin), Ok(()));
+    assert_eq!(
+        require_readable(pollin | c_int::from(libc::POLLOUT)),
+        Ok(())
+    );
+    let missing = Err(Error::sys("sd_journal_get_events", libc::EINVAL));
+    assert_eq!(require_readable(0), missing);
+    assert_eq!(require_readable(c_int::from(libc::POLLOUT)), missing);
+}
+
+#[test]
 fn a_watch_needs_a_tokio_runtime() {
     let dir = tempfile::tempdir().unwrap();
     let mut journal = open_dir(dir.path());

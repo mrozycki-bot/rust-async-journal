@@ -98,13 +98,6 @@ mod filter;
 mod journal;
 mod seek;
 mod stream;
-// Part of the bindings is not used by the read path: what the `Follow` stream of phase 3
-// needs (the journal watch, `process`, `events`, `timeout_usec`, the monotonic clock), and
-// the flags and calls that only the tests of the bindings use (`RUNTIME_ONLY`,
-// `CURRENT_USER`, `OS_ROOT`, `set_data_threshold`). The compiler reports those as unused;
-// each is declared once, in one place, and checked against the C header by the tests in
-// `src/sys/tests.rs`.
-#[allow(dead_code, unused_imports)]
 mod sys;
 
 pub use entry::{EntryRef, FieldRef};
@@ -113,7 +106,7 @@ pub use field_name::FieldName;
 pub use filter::{Filter, Priority};
 pub use journal::{Journal, Namespace};
 pub use seek::{BootId, SeekTo};
-pub use stream::Entries;
+pub use stream::{Entries, Follow};
 
 /// Support for the [`field_name!`] macro. Not public API.
 #[doc(hidden)]

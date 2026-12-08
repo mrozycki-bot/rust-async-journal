@@ -32,10 +32,16 @@ pub use ffi::SdId128;
 pub use watch::JournalWatch;
 
 /// `sd_journal_open_*` flags, as in `<systemd/sd-journal.h>`.
+///
+/// `RUNTIME_ONLY`, `CURRENT_USER` and `OS_ROOT` are declared for the tests of the bindings
+/// only (the library opens journals with the other four), so they exist only in test builds.
 pub const LOCAL_ONLY: c_int = ffi::SD_JOURNAL_LOCAL_ONLY;
+#[cfg(test)]
 pub const RUNTIME_ONLY: c_int = ffi::SD_JOURNAL_RUNTIME_ONLY;
 pub const SYSTEM: c_int = ffi::SD_JOURNAL_SYSTEM;
+#[cfg(test)]
 pub const CURRENT_USER: c_int = ffi::SD_JOURNAL_CURRENT_USER;
+#[cfg(test)]
 pub const OS_ROOT: c_int = ffi::SD_JOURNAL_OS_ROOT;
 pub const ALL_NAMESPACES: c_int = ffi::SD_JOURNAL_ALL_NAMESPACES;
 pub const INCLUDE_DEFAULT_NAMESPACE: c_int = ffi::SD_JOURNAL_INCLUDE_DEFAULT_NAMESPACE;
@@ -115,6 +121,15 @@ pub fn monotonic_now_usec() -> Result<u64> {
     secs.checked_mul(1_000_000)
         .and_then(|usec| usec.checked_add(nanos / 1000))
         .ok_or_else(overflow)
+}
+
+/// The deadline that `sd_journal_get_timeout` wrote: `UINT64_MAX` means "no deadline".
+pub fn timeout_from_raw(usec: u64) -> Option<u64> {
+    if usec == u64::MAX {
+        None
+    } else {
+        Some(usec)
+    }
 }
 
 /// What `RawJournal::process` reports.
@@ -395,7 +410,9 @@ impl RawJournal {
         unsafe { slice_from_libsystemd(CALL, data, len) }
     }
 
-    /// `sd_journal_set_data_threshold`.
+    /// `sd_journal_set_data_threshold`. The library sets the threshold only through
+    /// `get_data_whole`; this is for the tests of the bindings.
+    #[cfg(test)]
     pub fn set_data_threshold(&mut self, threshold: usize) -> Result<()> {
         // SAFETY: `handle` is open.
         let ret = unsafe { ffi::sd_journal_set_data_threshold(self.ptr(), threshold) };
@@ -462,7 +479,7 @@ impl RawJournal {
         // SAFETY: `handle` is open, and `usec` is a valid, writable `u64`.
         let ret = unsafe { ffi::sd_journal_get_timeout(self.ptr(), &mut usec) };
         Error::check("sd_journal_get_timeout", ret)?;
-        Ok(if usec == u64::MAX { None } else { Some(usec) })
+        Ok(timeout_from_raw(usec))
     }
 
     /// `sd_journal_process`: handle changes reported through the fd.

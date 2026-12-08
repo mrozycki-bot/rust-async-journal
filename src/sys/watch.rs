@@ -1,6 +1,7 @@
 //! The journal watch used by `follow()`: tokio's `AsyncFd` over a duplicate of
 //! libsystemd's inotify fd (PLAN.md A9).
 
+use std::ffi::c_int;
 use std::os::fd::OwnedFd;
 use std::task::{Context, Poll};
 
@@ -36,6 +37,7 @@ impl JournalWatch {
                 "follow() needs a Tokio runtime with the IO driver enabled",
             ));
         }
+        require_readable(journal.events()?)?;
         let duplicate = journal
             .fd()?
             .try_clone_to_owned()
@@ -74,6 +76,15 @@ impl JournalWatch {
         guard.clear_ready();
         Poll::Ready(result)
     }
+}
+
+/// Checks the event mask that `sd_journal_get_events` reports: the watch waits for the fd to
+/// become readable, so `POLLIN` must be in it (libsystemd reports exactly `POLLIN`).
+pub(super) fn require_readable(events: c_int) -> Result<()> {
+    if events & c_int::from(libc::POLLIN) == 0 {
+        return Err(Error::sys("sd_journal_get_events", libc::EINVAL));
+    }
+    Ok(())
 }
 
 /// An I/O error from tokio or the standard library, as an `Error`.

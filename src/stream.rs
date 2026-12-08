@@ -2,15 +2,19 @@
 
 use std::ffi::CString;
 use std::fmt;
+use std::future::Future;
 use std::pin::Pin;
 use std::task::{ready, Context, Poll};
+use std::time::Duration;
 
 use futures_core::stream::FusedStream;
 use futures_core::Stream;
+use tokio::time::{Instant, Sleep};
 
 use crate::entry::EntryRef;
 use crate::error::{Error, Result};
 use crate::journal::Journal;
+use crate::sys::{self, JournalWatch};
 
 /// What the error rule of PLAN.md A10 decides after a read error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,14 +119,14 @@ impl Core {
     }
 
     /// A read error from libsystemd (from `sd_journal_next`, the seek that starts the
-    /// stream, `sd_journal_process` or creating the watch): the item to yield, and the
-    /// stream ends if the error rule says so (PLAN.md A10).
-    pub(crate) fn read_error<T>(&mut self, error: Error) -> Step<T> {
+    /// stream, `sd_journal_process` or creating the watch): the error to yield, after the
+    /// error rule has decided whether the stream ends after it (PLAN.md A10).
+    pub(crate) fn read_error<T>(&mut self, error: Error) -> Result<T> {
         let journal = &self.journal;
         if self.rule.error(|| journal.position()) == Verdict::End {
             self.ended = true;
         }
-        Step::Item(Err(error))
+        Err(error)
     }
 
     /// Steps 2 and 3 of PLAN.md 2.4: finish the pending seek on the first call, then
@@ -145,7 +149,7 @@ impl Core {
                 }
                 // The seek stays pending, so the next step tries again; the error rule ends
                 // the stream if it keeps failing at the same position.
-                Err(error) => return self.read_error(error),
+                Err(error) => return Step::Item(self.read_error(error)),
             }
         }
         let moved = if self.positioned {
@@ -154,7 +158,7 @@ impl Core {
         } else {
             match self.journal.next() {
                 Ok(moved) => moved,
-                Err(error) => return self.read_error(error),
+                Err(error) => return Step::Item(self.read_error(error)),
             }
         };
         if !moved {
@@ -233,6 +237,195 @@ where
 }
 
 impl<T, F> FusedStream for Entries<F>
+where
+    F: FnMut(&mut EntryRef<'_>) -> Result<T>,
+{
+    fn is_terminated(&self) -> bool {
+        self.core.is_ended()
+    }
+}
+
+/// How long to wait for the deadline that `sd_journal_get_timeout` reported (PLAN.md 2.4,
+/// step 4): `None` if there is no deadline; no time at all if it has already passed.
+///
+/// `timeout_usec` and `now_usec` are `CLOCK_MONOTONIC` microseconds.
+pub(crate) fn wait_for(timeout_usec: Option<u64>, now_usec: u64) -> Option<Duration> {
+    timeout_usec.map(|deadline| Duration::from_micros(deadline.saturating_sub(now_usec)))
+}
+
+/// The timer of the `sd_journal_get_timeout` path: a boxed `Sleep`, made the first time a
+/// finite deadline is reported, so that `Follow` is `Unpin` (PLAN.md A7).
+#[derive(Default)]
+struct Timer {
+    sleep: Option<Pin<Box<Sleep>>>,
+}
+
+impl Timer {
+    /// Waits for `wait` from now. `None` means there is nothing to wait for, so no timer
+    /// is kept. Returns `Ready` once the time has passed; until then the task is woken when
+    /// it does.
+    ///
+    /// Without a Tokio runtime this is an `InvalidArgument` error instead of a panic (a
+    /// runtime without the time driver cannot be detected; `follow()` documents that). A
+    /// time too far away to be an `Instant` is treated as no deadline.
+    fn poll(&mut self, cx: &mut Context<'_>, wait: Option<Duration>) -> Result<Poll<()>> {
+        let Some(wait) = wait else {
+            self.sleep = None;
+            return Ok(Poll::Pending);
+        };
+        if tokio::runtime::Handle::try_current().is_err() {
+            return Err(Error::invalid_argument(
+                "runtime",
+                "follow() needs a Tokio runtime with the time driver enabled",
+            ));
+        }
+        let Some(target) = Instant::now().checked_add(wait) else {
+            self.sleep = None;
+            return Ok(Poll::Pending);
+        };
+        let sleep = match &mut self.sleep {
+            Some(sleep) => {
+                sleep.as_mut().reset(target);
+                sleep
+            }
+            empty => empty.insert(Box::pin(tokio::time::sleep_until(target))),
+        };
+        Ok(sleep.as_mut().poll(cx))
+    }
+
+    /// Nothing is waited for any more.
+    fn cancel(&mut self) {
+        self.sleep = None;
+    }
+}
+
+/// What waiting for a change achieved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Waited {
+    /// The journal's fd was readable and `sd_journal_process` has run: look for entries.
+    Changed,
+    /// The deadline of `sd_journal_get_timeout` passed and `sd_journal_process` has run.
+    TimerFired,
+    /// Nothing yet; the task is woken when something happens.
+    Pending,
+}
+
+/// A stream of the entries of a journal that never ends on its own: at the end of the data
+/// it waits for more. Made by [`Journal::follow`], which documents the runtime it needs.
+///
+/// It implements `futures::Stream<Item = Result<T>>`, where `T` is what the closure returns.
+/// It is `Unpin` whatever the closure is, so `StreamExt::next()` works on it directly, and
+/// it implements `FusedStream`, whose `is_terminated` is `false` until the error rule has
+/// ended the stream (a read error that repeats at the same position, DESIGN.md D12).
+///
+/// `next()` is cancel-safe, also while the stream waits: dropping it, for example through
+/// `tokio::time::timeout`, never loses an entry.
+pub struct Follow<F> {
+    core: Core,
+    f: F,
+    /// Made the first time the stream has to wait (PLAN.md 2.4, step 4).
+    watch: Option<JournalWatch>,
+    timer: Timer,
+}
+
+// Nothing in `Follow` is pin-projected: the closure is only called through `&mut`, the
+// timer's `Sleep` is boxed, and no field is borrowed from another.
+impl<F> Unpin for Follow<F> {}
+
+impl<F> fmt::Debug for Follow<F> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Follow")
+            .field("core", &self.core)
+            .field("watching", &self.watch.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<F> Follow<F> {
+    pub(crate) fn new(journal: Journal, f: F) -> Self {
+        Follow {
+            core: Core::new(journal),
+            f,
+            watch: None,
+            timer: Timer::default(),
+        }
+    }
+
+    /// Step 4 of PLAN.md 2.4, after `sd_journal_next` found no entry: wait for the journal's
+    /// fd or the deadline of `sd_journal_get_timeout`, and call `sd_journal_process`.
+    fn wait(&mut self, cx: &mut Context<'_>) -> Result<Waited> {
+        let watch = match &mut self.watch {
+            Some(watch) => watch,
+            empty => empty.insert(JournalWatch::new(self.core.journal.raw_mut())?),
+        };
+        let raw = self.core.journal.raw_mut();
+        if let Poll::Ready(processed) = watch.poll_wait(raw, cx) {
+            processed?;
+            self.timer.cancel();
+            return Ok(Waited::Changed);
+        }
+        // The fd is not ready. libsystemd may still want `process` at a deadline.
+        let timeout = raw.timeout_usec()?;
+        let wait = match timeout {
+            Some(_) => wait_for(timeout, sys::monotonic_now_usec()?),
+            None => None,
+        };
+        match self.timer.poll(cx, wait)? {
+            Poll::Ready(()) => {
+                raw.process()?;
+                Ok(Waited::TimerFired)
+            }
+            Poll::Pending => Ok(Waited::Pending),
+        }
+    }
+}
+
+impl<T, F> Stream for Follow<F>
+where
+    F: FnMut(&mut EntryRef<'_>) -> Result<T>,
+{
+    type Item = Result<T>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        if this.core.is_ended() {
+            return Poll::Ready(None);
+        }
+        // As for `Entries`: nothing has been read if the budget is used up. A return of
+        // `Pending` below drops `coop` without `made_progress`, which gives the budget back.
+        let coop = ready!(tokio::task::coop::poll_proceed(cx));
+        let mut timer_fired = false;
+        loop {
+            match this.core.step(&mut this.f) {
+                Step::Item(item) => {
+                    coop.made_progress();
+                    return Poll::Ready(Some(item));
+                }
+                Step::Ended => return Poll::Ready(None),
+                Step::CaughtUp => {}
+            }
+            match this.wait(cx) {
+                Ok(Waited::Changed) => {}
+                Ok(Waited::TimerFired) => {
+                    // A deadline that is already past again after `process` would make this
+                    // loop spin; go through the scheduler instead.
+                    if timer_fired {
+                        cx.waker().wake_by_ref();
+                        return Poll::Pending;
+                    }
+                    timer_fired = true;
+                }
+                Ok(Waited::Pending) => return Poll::Pending,
+                Err(error) => {
+                    coop.made_progress();
+                    return Poll::Ready(Some(this.core.read_error(error)));
+                }
+            }
+        }
+    }
+}
+
+impl<T, F> FusedStream for Follow<F>
 where
     F: FnMut(&mut EntryRef<'_>) -> Result<T>,
 {
@@ -371,5 +564,205 @@ mod tests {
     fn entries_is_a_fused_stream_with_the_item_type_of_the_closure() {
         fn is_stream<S: Stream<Item = Result<u8>> + FusedStream + Unpin>() {}
         is_stream::<Entries<fn(&mut EntryRef<'_>) -> Result<u8>>>();
+    }
+
+    #[test]
+    fn follow_is_send_when_the_closure_is_and_always_unpin() {
+        assert_send::<Follow<fn(&mut EntryRef<'_>) -> Result<u8>>>();
+        assert_unpin::<Follow<fn(&mut EntryRef<'_>) -> Result<u8>>>();
+        // Unpin whatever the closure is, even one that is not.
+        assert_unpin::<Follow<PhantomPinned>>();
+        static_assertions::assert_not_impl_any!(Follow<std::rc::Rc<u8>>: Send);
+        static_assertions::assert_not_impl_any!(Follow<fn(&mut EntryRef<'_>) -> Result<u8>>: Sync);
+    }
+
+    #[test]
+    fn follow_is_a_fused_stream_with_the_item_type_of_the_closure() {
+        fn is_stream<S: Stream<Item = Result<u8>> + FusedStream + Unpin>() {}
+        is_stream::<Follow<fn(&mut EntryRef<'_>) -> Result<u8>>>();
+    }
+
+    #[test]
+    fn a_new_follow_is_not_terminated_and_has_no_watch_yet() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = Journal::open_directory(dir.path()).unwrap();
+        let stream = journal.follow(|_| Ok(()));
+        assert!(!stream.is_terminated());
+        // The watch is made the first time the stream has to wait, not before.
+        assert!(stream.watch.is_none());
+    }
+
+    // The conversion of the deadline from `sd_journal_get_timeout` (PLAN.md section 4).
+    const SECOND: u64 = 1_000_000;
+
+    #[test]
+    fn the_unsigned_maximum_means_no_deadline() {
+        assert_eq!(sys::timeout_from_raw(u64::MAX), None);
+        assert_eq!(wait_for(sys::timeout_from_raw(u64::MAX), 5 * SECOND), None);
+        assert_eq!(sys::timeout_from_raw(0), Some(0));
+        assert_eq!(sys::timeout_from_raw(u64::MAX - 1), Some(u64::MAX - 1));
+    }
+
+    #[test]
+    fn a_deadline_in_the_past_is_now() {
+        let now = 100 * SECOND;
+        assert_eq!(wait_for(Some(now - 1), now), Some(Duration::ZERO));
+        assert_eq!(wait_for(Some(0), now), Some(Duration::ZERO));
+        assert_eq!(wait_for(Some(now), now), Some(Duration::ZERO));
+    }
+
+    #[test]
+    fn a_deadline_in_the_future_is_the_time_until_it() {
+        let now = 100 * SECOND;
+        assert_eq!(wait_for(Some(now + 1), now), Some(Duration::from_micros(1)));
+        assert_eq!(
+            wait_for(Some(now + 2 * SECOND), now),
+            Some(Duration::from_secs(2))
+        );
+    }
+
+    #[test]
+    fn a_deadline_far_in_the_future_does_not_overflow() {
+        assert_eq!(
+            wait_for(Some(u64::MAX - 1), 0),
+            Some(Duration::from_micros(u64::MAX - 1))
+        );
+        assert_eq!(
+            wait_for(Some(u64::MAX - 1), u64::MAX - 1),
+            Some(Duration::ZERO)
+        );
+        // Also when `now` is past it by a lot.
+        assert_eq!(wait_for(Some(1), u64::MAX), Some(Duration::ZERO));
+    }
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    /// Polls `timer` as a future that is ready when the time has passed.
+    async fn timer_passes(timer: &mut Timer, wait: Option<Duration>) -> Result<()> {
+        std::future::poll_fn(|cx| match timer.poll(cx, wait) {
+            Ok(Poll::Pending) => Poll::Pending,
+            Ok(Poll::Ready(())) => Poll::Ready(Ok(())),
+            Err(error) => Poll::Ready(Err(error)),
+        })
+        .await
+    }
+
+    #[test]
+    fn the_timer_fires_for_a_deadline_in_the_past() {
+        runtime().block_on(async {
+            let mut timer = Timer::default();
+            let fired = tokio::time::timeout(
+                Duration::from_secs(10),
+                timer_passes(&mut timer, Some(Duration::ZERO)),
+            )
+            .await;
+            assert_eq!(fired, Ok(Ok(())));
+        });
+    }
+
+    #[test]
+    fn the_timer_waits_for_a_deadline_in_the_future() {
+        runtime().block_on(async {
+            let mut timer = Timer::default();
+            let start = std::time::Instant::now();
+            let fired = tokio::time::timeout(
+                Duration::from_secs(10),
+                timer_passes(&mut timer, Some(Duration::from_millis(60))),
+            )
+            .await;
+            assert_eq!(fired, Ok(Ok(())));
+            // Timers never fire early.
+            assert!(start.elapsed() >= Duration::from_millis(55));
+        });
+    }
+
+    #[test]
+    fn the_timer_is_reset_by_a_new_deadline() {
+        runtime().block_on(async {
+            let mut timer = Timer::default();
+            // A first deadline an hour away: pending. The second poll gives a deadline that
+            // has passed, and the same timer fires.
+            let waiting = tokio::time::timeout(
+                Duration::from_millis(30),
+                timer_passes(&mut timer, Some(Duration::from_secs(3600))),
+            )
+            .await;
+            assert!(waiting.is_err());
+            assert!(timer.sleep.is_some());
+            let fired = tokio::time::timeout(
+                Duration::from_secs(10),
+                timer_passes(&mut timer, Some(Duration::ZERO)),
+            )
+            .await;
+            assert_eq!(fired, Ok(Ok(())));
+        });
+    }
+
+    #[test]
+    fn no_deadline_means_no_timer_and_a_pending_poll() {
+        runtime().block_on(async {
+            let mut timer = Timer::default();
+            let waiting = tokio::time::timeout(
+                Duration::from_millis(30),
+                timer_passes(&mut timer, Some(Duration::from_secs(3600))),
+            )
+            .await;
+            assert!(waiting.is_err());
+            assert!(timer.sleep.is_some());
+            // The deadline went away (libsystemd reports none): the timer is dropped.
+            let waiting =
+                tokio::time::timeout(Duration::from_millis(30), timer_passes(&mut timer, None))
+                    .await;
+            assert!(waiting.is_err());
+            assert!(timer.sleep.is_none());
+        });
+    }
+
+    #[test]
+    fn a_deadline_too_far_away_for_an_instant_is_not_a_timer() {
+        runtime().block_on(async {
+            let mut timer = Timer::default();
+            let waiting = tokio::time::timeout(
+                Duration::from_millis(30),
+                timer_passes(&mut timer, Some(Duration::MAX)),
+            )
+            .await;
+            assert!(waiting.is_err());
+            assert!(timer.sleep.is_none());
+            // A very far one that does fit in an `Instant` is a timer that does not panic.
+            let waiting = tokio::time::timeout(
+                Duration::from_millis(30),
+                timer_passes(&mut timer, Some(Duration::from_micros(u64::MAX - 1))),
+            )
+            .await;
+            assert!(waiting.is_err());
+        });
+    }
+
+    #[test]
+    fn the_timer_without_a_tokio_runtime_is_an_error_not_a_panic() {
+        let waker = futures::task::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        let mut timer = Timer::default();
+        let error = timer
+            .poll(&mut cx, Some(Duration::from_secs(1)))
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                Error::InvalidArgument {
+                    what: "runtime",
+                    ..
+                }
+            ),
+            "{error}"
+        );
+        // With nothing to wait for it needs no runtime.
+        assert_eq!(timer.poll(&mut cx, None), Ok(Poll::Pending));
     }
 }

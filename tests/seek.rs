@@ -1,16 +1,19 @@
-//! Seeks on fixtures (PLAN.md 5.4), except the cases that use `follow()` (phase 3): `Head`,
-//! `Realtime`, `Monotonic` (the matrix of check V20, DESIGN.md 6.18), `Cursor`, `Tail`, two
-//! seeks in a row, and filters before or after the seek (DESIGN.md 6.2).
+//! Seeks on fixtures (PLAN.md 5.4): `Head`, `Realtime`, `Monotonic` (the matrix of check V20,
+//! DESIGN.md 6.18), `Cursor`, `Tail`, two seeks in a row, and filters before or after the
+//! seek (DESIGN.md 6.2); then the cases that use `follow()`, where a file is moved into the
+//! folder after the stream has started (A2).
 
 #[macro_use]
 mod common;
 
 use async_journal::{field_name, Error, FieldName, Filter, Journal, SeekTo};
 use common::{
-    boot_id, messages, msgs, standard_dir, standard_where, two_boot_fixture, with_timeout, BOOT_A,
-    BOOT_A_FIRST_USEC, BOOT_B, BOOT_B_FIRST_USEC, FIRST_USEC, STANDARD_BOOT,
+    boot_id, is_pending, later_standard, message_of, messages, move_into, msgs, standard_dir,
+    standard_where, take, two_boot_fixture, with_timeout, BOOT_A, BOOT_A_FIRST_USEC, BOOT_B,
+    BOOT_B_FIRST_USEC, FIRST_USEC, STANDARD_BOOT,
 };
 use futures::StreamExt;
+use std::time::Duration;
 
 const ALL_TWO_BOOTS: [&str; 10] = [
     "A-0", "A-1", "A-2", "A-3", "A-4", "B-0", "B-1", "B-2", "B-3", "B-4",
@@ -221,7 +224,7 @@ async fn a_boot_filter_limits_a_monotonic_seek_to_one_boot() {
 #[tokio::test]
 #[ignore = "needs the test container; run just test"]
 async fn a_boot_without_entries_starts_like_tail_and_gives_nothing_to_entries() {
-    // With `follow()` this also returns entries that arrive later (phase 3).
+    // With `follow()` this also returns entries that arrive later (tested below).
     let dir = standard_dir("m", 5, FIRST_USEC);
     assert_eq!(
         read_both_ways(&dir, &[], mono(BOOT_A, 1.0)).await,
@@ -437,4 +440,167 @@ async fn filters_before_or_after_the_seek_give_the_same_result_for_every_seek_ki
             "{what}"
         );
     }
+}
+
+// ---------------------------------------------------------------------------------------
+// With `follow()`: entries that arrive after the stream started (A2, DESIGN.md 6.5).
+
+/// Follows `dir` with the filters and the seek (in the order `filter_first` says), checks
+/// that nothing is returned from what is already there, moves in a file with the entries
+/// `new-0` to `new-3`, and returns the next `count` messages, after checking that no more
+/// arrive.
+async fn follow_then_move_in(
+    dir: &tempfile::TempDir,
+    filters: &[Filter],
+    seek: SeekTo,
+    filter_first: bool,
+    count: usize,
+) -> Vec<String> {
+    let mut journal = Journal::open_directory(dir.path()).unwrap();
+    if filter_first {
+        for filter in filters {
+            journal.add_filter(filter.clone()).unwrap();
+        }
+    }
+    journal.seek(seek).unwrap();
+    if !filter_first {
+        for filter in filters {
+            journal.add_filter(filter.clone()).unwrap();
+        }
+    }
+    let mut stream = journal.follow(message_of);
+    // This first poll finishes the seek, and then waits: the entries that are already
+    // there are not returned.
+    assert!(
+        is_pending(&mut stream, Duration::from_millis(200)).await,
+        "the stream returned an entry that was there before it started"
+    );
+    move_into(&later_standard("new", 4), dir.path(), "late.journal");
+    let messages = take(&mut stream, count).await;
+    assert!(
+        is_pending(&mut stream, Duration::from_millis(200)).await,
+        "the stream returned more than the expected entries after {messages:?}"
+    );
+    assert!(!futures::stream::FusedStream::is_terminated(&stream));
+    messages
+}
+
+/// `follow_then_move_in` in both orders of filter and seek (DESIGN.md 6.2); fails if the
+/// two differ.
+async fn follow_both_ways(
+    make_dir: impl Fn() -> tempfile::TempDir,
+    filters: &[Filter],
+    seek: SeekTo,
+    count: usize,
+) -> Vec<String> {
+    let first = follow_then_move_in(&make_dir(), filters, seek.clone(), true, count).await;
+    let second = follow_then_move_in(&make_dir(), filters, seek.clone(), false, count).await;
+    assert_eq!(first, second, "filter before or after {seek:?}");
+    first
+}
+
+fn finished_fixture() -> tempfile::TempDir {
+    standard_dir("t", 10, FIRST_USEC)
+}
+
+fn empty_folder() -> tempfile::TempDir {
+    tempfile::tempdir().unwrap()
+}
+
+#[tokio::test]
+#[ignore = "needs the test container; run just test"]
+async fn with_follow_tail_returns_nothing_that_was_there_and_all_of_a_file_moved_in_later() {
+    // The tail step finishes on the first poll, with no filter: `previous` lands on the
+    // last entry, and every entry of the new file comes after it (A2).
+    assert_eq!(
+        follow_both_ways(finished_fixture, &[], SeekTo::Tail, 4).await,
+        msgs(&["new-0", "new-1", "new-2", "new-3"])
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs the test container; run just test"]
+async fn with_follow_tail_and_a_filter_added_after_the_seek_the_matching_entries_arrive() {
+    // `follow_both_ways` adds the filter before and after the seek. The filter matches
+    // entries of the existing file, so `previous` lands on the last of those.
+    let b = [Filter::new().unit("b.service")];
+    assert_eq!(
+        follow_both_ways(finished_fixture, &b, SeekTo::Tail, 2).await,
+        msgs(&["new-1", "new-3"])
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs the test container; run just test"]
+async fn with_follow_tail_on_an_empty_folder_every_entry_of_the_first_file_arrives() {
+    // `previous` returns 0, so the tail step falls back to the head: without that, 245
+    // returns only the last entry and 255 nothing (DESIGN.md 6.5).
+    assert_eq!(
+        follow_both_ways(empty_folder, &[], SeekTo::Tail, 4).await,
+        msgs(&["new-0", "new-1", "new-2", "new-3"])
+    );
+    let b = [Filter::new().unit("b.service")];
+    assert_eq!(
+        follow_both_ways(empty_folder, &b, SeekTo::Tail, 2).await,
+        msgs(&["new-1", "new-3"])
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs the test container; run just test"]
+async fn with_follow_tail_and_a_filter_that_matches_nothing_yet_the_first_matches_arrive() {
+    // Nothing in the existing file has `MESSAGE=new-1`, so `previous` returns 0 even though
+    // the folder has entries; the fallback to the head gives every later match.
+    assert_eq!(
+        follow_both_ways(finished_fixture, &[message("new-1")], SeekTo::Tail, 1).await,
+        msgs(&["new-1"])
+    );
+    assert_eq!(
+        follow_both_ways(empty_folder, &[message("new-1")], SeekTo::Tail, 1).await,
+        msgs(&["new-1"])
+    );
+    // And a filter that never matches: nothing arrives, and the stream does not end.
+    assert_eq!(
+        follow_both_ways(finished_fixture, &[message("none")], SeekTo::Tail, 0).await,
+        Vec::<String>::new()
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs the test container; run just test"]
+async fn with_follow_a_boot_without_entries_starts_like_tail() {
+    // A12: a monotonic seek in a boot that has no entries continues as for `Tail`.
+    let nothing_there = mono(BOOT_A, 1.0);
+    assert_eq!(
+        follow_both_ways(finished_fixture, &[], nothing_there.clone(), 4).await,
+        msgs(&["new-0", "new-1", "new-2", "new-3"])
+    );
+    assert_eq!(
+        follow_both_ways(empty_folder, &[], nothing_there.clone(), 4).await,
+        msgs(&["new-0", "new-1", "new-2", "new-3"])
+    );
+    let b = [Filter::new().unit("b.service")];
+    assert_eq!(
+        follow_both_ways(finished_fixture, &b, nothing_there, 2).await,
+        msgs(&["new-1", "new-3"])
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs the test container; run just test"]
+async fn with_follow_a_seek_to_the_head_reads_what_is_there_and_then_what_arrives() {
+    let dir = finished_fixture();
+    let mut stream = Journal::open_directory(dir.path())
+        .unwrap()
+        .follow(message_of);
+    assert_eq!(
+        take(&mut stream, 10).await,
+        standard_where("t", 10, |_| true)
+    );
+    assert!(is_pending(&mut stream, Duration::from_millis(200)).await);
+    move_into(&later_standard("new", 4), dir.path(), "late.journal");
+    assert_eq!(
+        take(&mut stream, 4).await,
+        msgs(&["new-0", "new-1", "new-2", "new-3"])
+    );
 }

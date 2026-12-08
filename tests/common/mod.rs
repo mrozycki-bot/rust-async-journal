@@ -3,14 +3,14 @@
 //! Phase 1 had the basics: the fixture builder, the child-process runner and the timeout
 //! wrapper. Phase 2 adds what the read-path tests share: reading a whole stream, the
 //! two-boot fixture, compressed fixtures and one damaged-data helper (the start of
-//! `Corrupt`). The live writer (`LiveWriter`) and `rotate()` come with the tests that need
-//! them.
+//! `Corrupt`). Phase 3 adds `LiveWriter` (entries sent to a running journald) and the helpers
+//! that move a new file into a followed folder. `rotate()` comes with the tests that need it.
 //!
 //! Every test file that uses these includes them with `#[macro_use] mod common;`.
 
-// Each integration test file is a crate of its own and uses only some of these helpers
-// and macros; the compiler would report the others as unused in that crate.
-#![allow(dead_code, unused_macros)]
+// Each integration test file is a crate of its own and uses only some of these helpers,
+// macros and re-exports; the compiler would report the others as unused in that crate.
+#![allow(dead_code, unused_macros, unused_imports)]
 
 use std::future::Future;
 use std::path::Path;
@@ -19,6 +19,10 @@ use std::time::Duration;
 
 use async_journal::{BootId, FieldName, Journal};
 use futures::StreamExt;
+
+mod live;
+
+pub use live::LiveWriter;
 
 /// The boot ID of every entry made by [`FixtureBuilder::standard`]; the same as in the
 /// `_make-journal` recipe of the justfile.
@@ -328,6 +332,35 @@ pub async fn read_messages(journal: Journal) -> Vec<String> {
     out
 }
 
+/// The next `count` items of `stream`, which must all be `Ok`; fails the test if they take
+/// longer than 10 s in all.
+pub async fn take<S>(stream: &mut S, count: usize) -> Vec<String>
+where
+    S: futures::Stream<Item = async_journal::Result<String>> + Unpin,
+{
+    with_timeout(async {
+        let mut out = Vec::new();
+        while out.len() < count {
+            let item = stream
+                .next()
+                .await
+                .expect("the stream ended while more entries were expected");
+            out.push(item.expect("reading an entry"));
+        }
+        out
+    })
+    .await
+}
+
+/// `true` if `stream` gives no item within `wait`. The `next()` future that did not finish
+/// is dropped, which is cancel-safe: no entry is lost by it.
+pub async fn is_pending<S>(stream: &mut S, wait: Duration) -> bool
+where
+    S: futures::Stream + Unpin,
+{
+    tokio::time::timeout(wait, stream.next()).await.is_err()
+}
+
 /// A list of messages, as owned strings.
 pub fn msgs(list: &[&str]) -> Vec<String> {
     list.iter().map(|s| (*s).to_owned()).collect()
@@ -385,6 +418,27 @@ pub fn standard_dir(tag: &str, count: u64, first_usec: u64) -> tempfile::TempDir
     let dir = tempfile::tempdir().expect("create a temporary folder");
     FixtureBuilder::standard(tag, count, first_usec).write(dir.path(), "test.journal");
     dir
+}
+
+/// Writes a file `<dir>/<name>` the way a backup tool would drop one into a followed folder:
+/// the file is written somewhere else and then moved in, so it appears complete. `name`
+/// should end in `.journal`.
+pub fn move_into(builder: &FixtureBuilder, dir: &Path, name: &str) {
+    let staging = tempfile::tempdir().expect("create a staging folder");
+    builder.write(staging.path(), name);
+    std::fs::rename(staging.path().join(name), dir.join(name)).expect("move the file in");
+}
+
+/// Entries `<tag>-0` to `<tag>-<count - 1>` of the standard shape, 1000 s after the entries
+/// of [`standard_dir`] (in realtime and monotonic time), so that they sort after them: the
+/// entries of a file that is added to a followed folder later.
+pub fn later_standard(tag: &str, count: u64) -> FixtureBuilder {
+    FixtureBuilder::standard_at(
+        tag,
+        count,
+        FIRST_USEC + 1_000_000_000,
+        1_000_000_000 + 1_000_000,
+    )
 }
 
 /// Like [`standard_dir`], for a fixture half a second after the standard one, with monotonic
