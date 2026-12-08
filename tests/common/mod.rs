@@ -266,8 +266,10 @@ pub fn damage_data_object(path: &Path, payload: &[u8]) {
     // A data object is a header and five 8-byte fields before the payload (64 bytes), or 72
     // in the compact format of systemd 252 and later.
     let mut hits = Vec::new();
+    let first_byte = *payload.first().expect("a payload");
     for start in 72..bytes.len().saturating_sub(payload.len()) {
-        if bytes.get(start..start + payload.len()) != Some(payload) {
+        // The cheap test first: the file is mostly zero bytes, and this runs under Valgrind too.
+        if bytes[start] != first_byte || bytes.get(start..start + payload.len()) != Some(payload) {
             continue;
         }
         for payload_offset in [64_usize, 72] {
