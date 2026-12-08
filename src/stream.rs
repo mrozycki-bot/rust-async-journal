@@ -203,9 +203,11 @@ impl Core {
     /// has to be read here: once `sd_journal_process` has run, libsystemd may have forgotten
     /// the current entry (it drops the current file when it is rotated away).
     ///
-    /// This is one `sd_journal_get_cursor` per wait that followed at least one entry.
+    /// This is one `sd_journal_get_cursor` per wait that followed at least one entry, and
+    /// only on a stream with a filter: the race needs a match, so without one nothing
+    /// is remembered and nothing is re-seeked.
     pub(crate) fn remember_position(&mut self) -> Result<()> {
-        if self.moved_on {
+        if self.moved_on && self.journal.has_filter() {
             self.resume = Resume::After(self.journal.current_cursor()?);
             self.moved_on = false;
         }
@@ -219,8 +221,10 @@ impl Core {
     /// If that step finds nothing, libsystemd may be holding an entry back (a race with a
     /// match set, documented on `Journal::follow`), so the journal is seeked again to where
     /// the stream is (`resume`) and read once more. The seek makes libsystemd look at the
-    /// files afresh. This happens at most once per wake-up, never in a loop. As always,
-    /// everything is inside this one call, so nothing is lost if the stream is dropped.
+    /// files afresh. This happens only on a stream with a filter (the race needs a match;
+    /// an unfiltered stream returns after the first step), at most once per wake-up, never
+    /// in a loop. As always, everything is inside this one call, so nothing is lost if the
+    /// stream is dropped.
     pub(crate) fn step_after_wake<T, F>(&mut self, f: &mut F) -> Step<T>
     where
         F: FnMut(&mut EntryRef<'_>) -> Result<T>,
@@ -228,6 +232,9 @@ impl Core {
         match self.step(f) {
             Step::CaughtUp => {}
             other => return other,
+        }
+        if !self.journal.has_filter() {
+            return Step::CaughtUp;
         }
         if let Err(error) = self.journal.reseek(&self.resume) {
             return Step::Item(self.read_error(error));
@@ -693,6 +700,68 @@ mod tests {
         assert!(!stream.is_terminated());
         // The watch is made the first time the stream has to wait, not before.
         assert!(stream.watch.is_none());
+    }
+
+    // The re-seek after a wake-up (DESIGN.md 4.3b) is only for streams with a filter. The
+    // probes below use an empty folder and a position that cannot be sought to or read, so
+    // that whether libsystemd was asked shows as an error; a filtered core is the control.
+
+    /// A core over an empty folder that has already taken its first step (the start seek is
+    /// finished), with the filter `_SYSTEMD_UNIT=a` if `filtered`.
+    fn started_core(dir: &tempfile::TempDir, filtered: bool) -> Core {
+        let mut journal = Journal::open_directory(dir.path()).unwrap();
+        if filtered {
+            journal
+                .add_filter(crate::filter::Filter::new().unit("a"))
+                .unwrap();
+        }
+        let mut core = Core::new(journal);
+        assert!(matches!(core.step(&mut |_| Ok(())), Step::CaughtUp));
+        core
+    }
+
+    #[test]
+    fn a_stream_with_a_filter_re_seeks_after_a_wake_up_that_found_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = started_core(&dir, true);
+        // A cursor libsystemd rejects: the seek fails if, and only if, it is made.
+        core.resume = Resume::At(CString::new("garbage").unwrap());
+        assert!(matches!(
+            core.step_after_wake(&mut |_| Ok(())),
+            Step::Item(Err(_))
+        ));
+    }
+
+    #[test]
+    fn a_stream_without_a_filter_does_not_re_seek_after_a_wake_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = started_core(&dir, false);
+        core.resume = Resume::At(CString::new("garbage").unwrap());
+        // No seek is made, so there is no error, and the position is not used.
+        assert!(matches!(
+            core.step_after_wake(&mut |_| Ok(())),
+            Step::CaughtUp
+        ));
+        assert!(core.skip.is_none());
+    }
+
+    #[test]
+    fn a_stream_with_a_filter_reads_the_cursor_before_it_waits() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = started_core(&dir, true);
+        // An entry was delivered, so the cursor is read; there is no current entry here,
+        // so libsystemd fails.
+        core.moved_on = true;
+        assert!(core.remember_position().is_err());
+    }
+
+    #[test]
+    fn a_stream_without_a_filter_does_not_read_the_cursor_before_it_waits() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = started_core(&dir, false);
+        core.moved_on = true;
+        assert_eq!(core.remember_position(), Ok(()));
+        assert_eq!(core.resume, Resume::Head);
     }
 
     // The conversion of the deadline from `sd_journal_get_timeout` (PLAN.md section 4).

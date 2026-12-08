@@ -402,21 +402,23 @@ impl Journal {
     /// and 261, and the cause is in how libsystemd caches the number of entries of a file
     /// (DESIGN.md 6.19).
     ///
-    /// The stream works around this. Before it waits, it remembers the cursor of the last
-    /// entry it delivered. Whenever it has been woken (the journal's fd became readable, or
-    /// libsystemd's deadline passed) and `sd_journal_process` has run, and the first read
-    /// then finds nothing, it seeks to that cursor, reads the entry it delivered before (and
-    /// skips it, so nothing is delivered twice) and reads once more, which finds an entry
-    /// that was held back. If it has delivered nothing yet, it repeats the seek that started
-    /// it instead (a tail seek, or a monotonic seek that ended after the last entry of its
-    /// boot, are remembered as "after that entry"). This is done at most once per wake-up,
-    /// never in a loop, so an idle stream does not spin.
+    /// The stream works around this, but only if the journal has a filter (at least one
+    /// match added with [`add_filter`](Journal::add_filter)); without one the race cannot
+    /// happen, and the stream does none of the following. Before it waits, it remembers the
+    /// cursor of the last entry it delivered. Whenever it has been woken (the journal's fd
+    /// became readable, or libsystemd's deadline passed) and `sd_journal_process` has run,
+    /// and the first read then finds nothing, it seeks to that cursor, reads the entry it
+    /// delivered before (and skips it, so nothing is delivered twice) and reads once more,
+    /// which finds an entry that was held back. If it has delivered nothing yet, it repeats
+    /// the seek that started it instead (a tail seek, or a monotonic seek that ended after
+    /// the last entry of its boot, are remembered as "after that entry"). This is done at
+    /// most once per wake-up, never in a loop, so an idle stream does not spin.
     ///
-    /// The cost is one `sd_journal_get_cursor` per wait that followed at least one entry, and
-    /// one seek and a read per wake-up that finds nothing. A stream with a filter on a busy
-    /// journal is woken by every entry that other readers want, matching or not, and pays for
-    /// the seek each time (libsystemd looks the position up in every journal file). A stream
-    /// without a filter pays it only for wake-ups that bring no entry, which are rare.
+    /// The cost, for a stream with a filter, is one `sd_journal_get_cursor` per wait that
+    /// followed at least one entry, and one seek and a read per wake-up that finds nothing.
+    /// Such a stream on a busy journal is woken by every entry that other readers want,
+    /// matching or not, and pays for the seek each time (libsystemd looks the position up in
+    /// every journal file). A stream without a filter pays nothing.
     /// [`entries`](Journal::entries) cannot work around it, since it does not wait, so on a
     /// journal that is being written it may end before the newest entry.
     ///
@@ -467,6 +469,13 @@ impl Journal {
     /// `sd_journal_test_cursor`: is the current entry the one with this cursor?
     pub(crate) fn test_cursor(&mut self, cursor: &CStr) -> Result<bool> {
         self.raw.test_cursor(cursor)
+    }
+
+    /// Whether the caller added at least one match with `add_filter`. The temporary
+    /// `_BOOT_ID` match of a monotonic seek is not counted: it is gone before the stream
+    /// reads.
+    pub(crate) fn has_filter(&self) -> bool {
+        !self.matches.is_empty()
     }
 
     /// Seeks again to `resume`, the position `Follow` re-seeks to after a wake-up that
