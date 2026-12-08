@@ -1,7 +1,0 @@
-# Newer systemd (Ubuntu 24.04 ships 255), to compare version-dependent behaviour.
-FROM ubuntu:24.04
-ENV DEBIAN_FRONTEND=noninteractive
-RUN apt-get update && apt-get install -y --no-install-recommends \
-        gcc libc6-dev libsystemd-dev pkg-config systemd systemd-journal-remote \
-    && rm -rf /var/lib/apt/lists/*
-WORKDIR /work

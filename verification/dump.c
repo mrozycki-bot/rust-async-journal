@@ -20,7 +20,8 @@ int main(int argc, char **argv) {
         if (r == 0) { printf("next -> 0 (end)\n"); break; }
         if (r < 0) { printf("next -> %s\n", strerror(-r)); continue; }
         const void *d; size_t l; uint64_t t = 0;
-        sd_journal_get_realtime_usec(j, &t);
+        int rt = sd_journal_get_realtime_usec(j, &t);
+        if (rt < 0) printf("realtime error: %s; ", strerror(-rt));
         r = sd_journal_get_data(j, "MESSAGE", &d, &l);
         if (r < 0) printf("entry t=%llu MESSAGE error: %s\n", (unsigned long long)t, strerror(-r));
         else printf("entry t=%llu %.*s\n", (unsigned long long)t, (int)l, (const char *)d);

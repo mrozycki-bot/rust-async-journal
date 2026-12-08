@@ -2,7 +2,7 @@
 
 An async Rust library for reading the systemd journal on Linux, built on libsystemd's `sd-journal` API.
 
-Status: design agreed, not implemented yet. Section 6 records libsystemd behaviour verified in Docker containers (scripts in [`verification/`](verification/)).
+Status: design agreed, not implemented yet. Section 6 records libsystemd behaviour verified on systemd 245, 255 and 261 in Docker containers (checks in [`verification/`](verification/), run with `just verify`).
 
 ## 1. Requirements
 
@@ -42,8 +42,21 @@ Status: design agreed, not implemented yet. Section 6 records libsystemd behavio
 ```rust
 pub type Result<T> = std::result::Result<T, Error>;
 
+#[non_exhaustive]
+pub enum Error {
+    /// libsystemd or the OS returned an error.
+    Sys { call: &'static str, errno: i32 },
+    /// An argument was rejected before any libsystemd call: a NUL byte in a path,
+    /// namespace, cursor or field name; an invalid field name; no Tokio runtime.
+    InvalidArgument { what: &'static str, reason: &'static str },
+}
+
 pub struct Journal { /* sd_journal*, fd */ }
 
+/// A name given to Named or NamedAndDefault that can never be a namespace (empty, ".",
+/// "..", or containing '/' or a NUL byte) makes open_system return
+/// Err(InvalidArgument). Any other name is passed to libsystemd; a namespace that
+/// doesn't exist opens without an error and returns no entries (6.7).
 pub enum Namespace {
     /// The default journal.
     Default,
@@ -98,14 +111,23 @@ pub enum Priority { Emerg = 0, Alert, Crit, Err, Warning, Notice, Info, Debug }
 pub enum SeekTo {
     /// Start at the first entry.
     Head,
-    /// Start after the last entry that exists now: only entries added later are returned.
-    /// Implemented as sd_journal_seek_tail + sd_journal_previous (see 6.3).
+    /// Start after the last entry that exists when the stream is first polled: only
+    /// entries added later are returned. Implemented as sd_journal_seek_tail; on the
+    /// first poll, after all filters are in place, sd_journal_previous, or
+    /// sd_journal_seek_head if nothing matches yet (see 6.3 and 6.5).
     Tail,
     /// First entry at or after this time, in microseconds since the Unix epoch.
     Realtime(u64),
-    /// First entry at or after this CLOCK_MONOTONIC time (microseconds) within the given boot.
+    /// The first entry of the given boot at or after this CLOCK_MONOTONIC time
+    /// (microseconds), then onwards in time, into later boots too. If the boot has no
+    /// entry at or after that time, reading starts right after the boot's last entry,
+    /// so the first entry may be from a later boot. If the boot has no entries at all,
+    /// the stream starts empty, like Tail. To read only one boot, add a _BOOT_ID filter.
+    /// Resolved to an exact entry when the stream starts; see 4.3a.
     Monotonic { boot_id: BootId, usec: u64 },
-    /// The entry with this cursor.
+    /// The entry with this cursor. A malformed cursor is an error. If no entry has this
+    /// cursor (for example one from another journal), reading starts at the position in
+    /// time the cursor names (6.12).
     Cursor(String),
 }
 
@@ -290,13 +312,25 @@ async fn main() -> async_journal::Result<()> {
 ### 4.2 Stream ownership and threads
 - `entries()` and `follow()` consume the `Journal`, so streams are `'static` and can be passed to `tokio::spawn` (requires `F: Send`).
 - `Journal` is `Send` but not `Sync`: libsystemd allows a handle to be used from any thread, one thread at a time.
-- A handle must not be used in a child process after `fork()`; libsystemd returns `-ECHILD`. This surfaces as an `Err`.
+- A handle must not be used in a child process after `fork()`; libsystemd returns `-ECHILD` from every call (6.15). This surfaces as an `Err`, and the stream ends after the second one (D12).
+- `Entries` and `Follow` are `Unpin` whatever the closure is (nothing in them is pin-projected; the timeout sleep is boxed), so `StreamExt::next()` works on them directly. Both implement `FusedStream`: `Entries` keeps returning `None` once it has ended, and `Follow` reports terminated only after the error rule of D12 ended it.
+- `entries()` needs no runtime at all: it can be polled by any executor, for example `futures::executor::block_on`. `follow()` needs a Tokio runtime with the IO and time drivers enabled. Without any Tokio runtime it yields `Err(InvalidArgument)` instead of panicking; a runtime built without `enable_io()` or `enable_time()` cannot be detected without panicking, so that requirement is documented on `follow()`.
 
 ### 4.3 Following (`follow()`)
-1. `sd_journal_get_fd()` is called once inside the constructor, right after opening, so no file-change events are missed between opening and the first wait (to be confirmed by PLAN.md check V16). If it fails (for example when the inotify instance limit is reached), the constructor closes the handle and returns the error.
+1. `sd_journal_get_fd()` is called once inside the constructor, right after opening, so the inotify watches exist before the first wait. (6.11 showed that even a late `get_fd` finds files added before it, because setting up the watches rescans the folders; the early call is kept as the simple, safe order.) If it fails (for example when the inotify instance limit is reached), the constructor closes the handle and returns the error. Each `Journal` therefore holds one inotify instance, also when only `entries()` is used; Linux limits these per user (`fs.inotify.max_user_instances`, often 128). The fd keeps its number and stays open until `sd_journal_close`, through files being added, rotated and deleted (6.11).
 2. The fd is registered with `tokio::io::unix::AsyncFd` lazily, the first time a `Follow` stream has to wait because no entry is available (constructors are synchronous and may run outside a Tokio runtime). What is registered is a duplicate of libsystemd's fd (`try_clone_to_owned`), owned by the `AsyncFd`. Registration uses `AsyncFd::register_with_interest`, an `unsafe fn` whose caller promises the fd stays open while the `AsyncFd` exists; owning the duplicate keeps that promise by construction. Both fds refer to the same inotify instance, so `sd_journal_process` drains the same queue the watch reports on. This happens in `src/sys/`, and costs one extra fd per `Follow` stream.
 3. Loop: `sd_journal_next()`. On `> 0`, run the closure and yield its result. On `0` (end of data), wait for the fd to become ready (event mask from `sd_journal_get_events()`) or for the deadline from `sd_journal_get_timeout()` to pass, then call `sd_journal_process()` and go back to `sd_journal_next()`. `SD_JOURNAL_INVALIDATE` (files added or removed, e.g. rotation) needs no special handling beyond continuing the loop.
 4. On a directory journal, `follow()` waits on the directory watch when the data runs out. It ends only when the stream is dropped (or wrapped in `tokio::time::timeout`).
+
+### 4.3a Monotonic seeks
+libsystemd's `sd_journal_seek_monotonic_usec` behaves differently on each supported version at the edges (6.12): past the boot's last entry it returns nothing (245), everything from the head (255) or the next boot (261); for a boot with no entries, everything (245, 255) or nothing (261). A boot filter alone doesn't fix this. So `seek(Monotonic)` only records the request, and the stream resolves it to an exact entry when it starts (where the tail step of `SeekTo::Tail` runs), using only behaviour that is the same on all three versions (verified by check V20, 6.18):
+
+1. Set only the match `_BOOT_ID=<boot>`, call `sd_journal_seek_monotonic_usec(boot, usec)`, and read forward, skipping entries whose monotonic time is below `usec`. Every entry read belongs to that boot, and the skipping also undoes 255's jump to the head. The first remaining entry is the target.
+2. If none is left: with the boot match still set, `sd_journal_seek_tail` and `sd_journal_previous` give the boot's last entry; the target is "just after" it.
+3. If the boot has no entries at all: the stream continues exactly as for `SeekTo::Tail`.
+4. Flush the matches, add the caller's filters again (the `Journal` keeps them; 6.2 shows their order relative to the seek doesn't matter), and `sd_journal_seek_cursor(target)`. When the target is "just after" the boot's last entry, the first entry read is skipped only if it is that entry (`sd_journal_test_cursor`): if the caller's filter excludes it, `sd_journal_next` already lands on the first matching entry after it, and skipping unconditionally would lose that entry (V20 shows this on all three versions).
+
+The cost is a one-time lookup when the stream starts.
 
 ### 4.4 Cancellation
 - `next()` is cancel-safe. Advancing the read position and running the closure both happen inside one poll, so dropping a pending `next()` future never loses an entry.
@@ -311,9 +345,19 @@ Tokio's own I/O types solve this with a per-task budget. The stream will take pa
 - Errors from the user's closure (including failed field reads) are passed through as the stream item.
 - After an error the stream continues with the next entry, as long as the read position moved. A read error that happens again at the same position, with no entry in between, is yielded and then ends the stream (D12). This covers errors that cannot go away by retrying at the same place, such as `-ECHILD` after `fork()` or polling `follow()` without a Tokio runtime. Otherwise the user stops by breaking out of the loop.
 - libsystemd hides some corruption completely; this library cannot report what libsystemd does not. See 6.4.
+- Damaged data could in principle crash libsystemd itself (SIGSEGV, or `abort()` from an internal assertion); Rust cannot catch that. None of the checks in section 6 has produced such a crash, and the corruption tests (PLAN.md 5.6) watch for it in child processes.
+- A journal file that is truncated *while* it is being read raises SIGBUS on systemd 245 and 261 (6.14). libsystemd's reader does not handle that, and neither can this library. Files already truncated when opened are handled: they return no entries, without an error.
 
 ### 4.7 Permissions (documentation)
-The crate documentation will state: the library does not check or obtain journal access. Without root or membership in the `systemd-journal` (or `adm`) group, `open_system` still succeeds but only returns the calling user's own entries, with no error. Providing access is the responsibility of the application and whoever deploys or runs it.
+The crate documentation will state: the library does not check or obtain journal access. `open_system` reads only the system journal files (`SD_JOURNAL_SYSTEM`). Verified on 245, 255 and 261 (6.10):
+- Without root or membership in the `systemd-journal` (or `adm`) group, `open_system` still succeeds, with no error, but returns **no entries at all**, not even the calling user's own: those are in the user's own journal file, which `SD_JOURNAL_SYSTEM` leaves out.
+- With the `systemd-journal` group, it returns the system journal's entries, but still not entries from per-user journal files.
+
+Providing access is the responsibility of the application and whoever deploys or runs it.
+
+### 4.8 Implementation notes
+- `sd_id128_t` is a C union of 16 bytes and two 64-bit words, 8-byte aligned, and is passed by value to `sd_journal_seek_monotonic_usec`. The binding uses a `#[repr(C)]` union with the same members, so the ABI matches on every architecture.
+- Journal files written by systemd 252 and later use the "compact" format by default, which 245 cannot read; 255 and later also write keyed hashes, which 245 skips (6.17). Test fixtures are therefore generated inside each test container, never committed as binary files.
 
 ## 5. Limits from systemd v245
 - No sequence numbers on entries (`sd_journal_get_seqnum` needs v254).
@@ -321,36 +365,169 @@ The crate documentation will state: the library does not check or obtain journal
 
 ## 6. Verified libsystemd behaviour
 
-Checked on systemd 245 (Ubuntu 20.04, the minimum) and systemd 255 (Ubuntu 24.04), with minimal C programs against fixture journal files written by `systemd-journal-remote`. Reproduce with `verification/run.sh`.
+Checked on systemd **245** (Ubuntu 20.04, the minimum), **255** (Ubuntu 24.04) and **261** (Ubuntu 26.10, the newest release), with small C programs in [`verification/`](verification/) run by `just verify` in the test images (`docker/Dockerfile`). Fixtures are written by `systemd-journal-remote`. The output of the last full run is in [`verification/results/just-verify-aarch64.txt`](verification/results/just-verify-aarch64.txt) (aarch64, December 2026). Results are the same on all three versions unless a version is named. Where a statement comes from reading libsystemd's source (tags v245 and v255) rather than from a check, it says so. Section numbers 6.5 onwards name the check (V1 to V19, PLAN.md 1.1) they come from.
 
 ### 6.1 Namespace subfolders
-`sd_journal_open_directory` on a parent folder reads `<parent>/<machine-id>/` but **not** `<parent>/<machine-id>.<namespace>/`. Pointing it directly at the namespace folder reads that namespace. Same on 245 and 255.
+`sd_journal_open_directory` on a parent folder reads `<parent>/<machine-id>/` but **not** `<parent>/<machine-id>.<namespace>/`. Pointing it directly at the namespace folder reads that namespace.
 
 Consequence: to read a backed-up namespace, pass the namespace folder itself to `open_directory`. Documented on `open_directory`.
 
 ### 6.2 Filter before or after seek
-For every seek kind (head, tail, realtime, monotonic, cursor), adding the match before or after the seek gave identical results. Same on 245 and 255. No ordering rule is needed in the API.
+For every seek kind (head, tail, realtime, monotonic, cursor), adding the match before or after the seek gave identical results. No ordering rule is needed in the API.
 
 ### 6.3 Seeking to the tail is version-dependent
-`sd_journal_seek_tail` followed by `sd_journal_next` returns the **last existing entry** on 245, but **nothing** on 255. `seek_tail` + `sd_journal_previous` + `sd_journal_next` behaves the same on both: `previous` lands on the last (matching) entry and `next` returns 0 until new entries arrive.
+`sd_journal_seek_tail` followed by `sd_journal_next` returns the **last existing entry** on 245, but **nothing** on 255 and 261. `seek_tail` + `sd_journal_previous` + `sd_journal_next` behaves the same on all three: `previous` lands on the last (matching) entry and `next` returns 0 until new entries arrive.
 
-Consequence: `SeekTo::Tail` is implemented as `seek_tail` followed by `previous`, giving "only entries added from now on" on every supported version.
+Consequence: `SeekTo::Tail` is built on `seek_tail` followed by `previous`; 6.5 completes the picture.
 
 ### 6.4 Corrupted data
-Entry 5 of 10 was damaged in three ways. Results were the same on 245 and 255 unless noted.
+Entry 5 of 10 was damaged in three ways.
 
 | Damage | No filter | With a filter matching entries 1, 3, 5, 7, 9 |
 |--------|-----------|-----------------------------------------------|
-| Entry object type byte | Entry 5 silently skipped, all others returned. `sd_journal_next` never returns an error. | Entries 1, 3 returned, then the stream **ends**. 5, 7 and 9 are silently lost. |
+| Entry object type byte | Entry 5 silently skipped, all others returned, and fully readable. `sd_journal_next` never returns an error. | Entries 1, 3 returned, then the stream **ends**. 5, 7 and 9 are silently lost. |
 | Entry object size field | Same as above. | Same as above. |
-| A field (data object) of entry 5 | All entries returned. Reading that field fails: `-EBADMSG` on 245, **`-ENOENT` on 255**. | Same: all matching entries returned, field read fails the same way. |
+| A field (data object) of entry 5 | All entries returned. See below for the reads on entry 5. | Same: all matching entries returned. |
+
+Reads on entry 5 when its `MESSAGE` data object is damaged (check V8):
+
+| Call | 245 | 255, 261 |
+|------|-----|----------|
+| `sd_journal_get_data("MESSAGE")` | `-EBADMSG` | **`-ENOENT`** |
+| `sd_journal_get_realtime_usec` | **`-EBADMSG`** | OK |
+| `sd_journal_get_monotonic_usec`, `sd_journal_get_cursor` | OK | OK |
+| `sd_journal_enumerate_data` | 2 fields, then `-EBADMSG` | 3 of 4 fields, then the end: the damaged field is **silently skipped** |
 
 Consequences:
-- The assumption that iteration moves on after an error holds, but in a different form than expected: libsystemd never reports a damaged entry from `sd_journal_next` at all. It skips the entry, or, with a filter active, may silently stop reading that file early. The library cannot detect or report either case.
-- Damaged fields are reported, as errors from `field()` / `for_each_field()`. On systemd >= 255 (at least) a damaged field is indistinguishable from a missing field: `-ENOENT` maps to `Ok(None)`.
-- The "return the error, then continue" behaviour (D12, 4.6) therefore applies to errors libsystemd actually returns: field reads, cursor/timestamp reads, and any errors from `sd_journal_next` or `sd_journal_process` in other situations.
+- libsystemd never reports a damaged entry from `sd_journal_next`. It skips the entry, or, with a filter active, may silently stop reading that file early. The library cannot detect or report either case.
+- On 245, damaged fields are reported, as errors from `field()`, `for_each_field()`, and even `realtime_usec()`. On 255 and later a damaged field is indistinguishable from a missing one: `field()` gives `Ok(None)`, and `for_each_field()` leaves it out.
+- The "return the error, then continue" behaviour (D12, 4.6) therefore applies to errors libsystemd actually returns: field reads, cursor and timestamp reads, and errors from `sd_journal_next` or `sd_journal_process` in other situations (6.15).
+
+### 6.5 Starting at the tail (V1)
+A folder is opened, the position is set up as listed, then a new file with 4 entries (new-0 to new-3, units a and b alternating; filter b matches new-1 and new-3) is moved into the folder, and the rest is read.
+
+| Scenario | 245 | 255, 261 |
+|----------|-----|----------|
+| Entries exist; `seek_tail`, `previous`, no filter | new-0 to new-3 | new-0 to new-3 |
+| Entries exist; `seek_tail`, `previous`, then filter b (the order before A2) | new-1, new-3 | new-1, new-3 |
+| Entries exist; `seek_tail`, filter b, `previous` (A2) | new-1, new-3 | new-1, new-3 |
+| Empty folder; `seek_tail`, `previous` returns 0, no fallback | **only new-3** | **nothing** |
+| Empty folder; as above, then `seek_head` (A2's fallback) | new-0 to new-3 | new-0 to new-3 |
+| Filter matching nothing yet; `previous` returns 0, no fallback | **only new-3** | **nothing** |
+| Filter matching nothing yet; then `seek_head` (fallback) | new-0 to new-3 | new-0 to new-3 |
+
+Consequence: A2 is confirmed. `seek_tail`, then the filters, then on the first poll `previous`, or `seek_head` when `previous` returns 0, gives exactly the new matching entries on every version. Without the fallback, new entries are lost.
+
+### 6.6 Field names (V2)
+| Name | `sd_journal_add_match` | `sd_journal_get_data` |
+|------|------------------------|------------------------|
+| `X`, `_X`, `X1` | accepted | accepted |
+| Leading digit (`1X`) | accepted | accepted |
+| 65 and 300 characters | accepted | accepted (no length limit; the source has none) |
+| Empty, `__X`, lowercase, mixed case, a space, non-ASCII | `-EINVAL` | `-EINVAL` |
+| `A=B` | accepted, as field `A` with value `B=1` | `-EINVAL` |
+
+Consequence: the `FieldName` rule (section 3, "Field names") is stricter than libsystemd's reader, never looser: it also rejects a leading digit and names over 64 bytes, as journald does when it writes fields. `A=B` in a match is exactly the silent misreading `FieldName` prevents.
+
+### 6.7 Namespace names (V3)
+`sd_journal_open_namespace` accepts any name: an empty name, `..`, `a/b`, 300 characters and a namespace that does not exist all open without an error and return no entries. `NULL` (default), `ns1`, `ns1` with `SD_JOURNAL_INCLUDE_DEFAULT_NAMESPACE`, and `SD_JOURNAL_ALL_NAMESPACES` return the expected entries.
+
+Consequence (owner's decision): libsystemd gives no feedback on a wrong namespace name, so the library rejects names that can never be a namespace (empty, `.`, `..`, or containing `/` or NUL) with `InvalidArgument`. Any other name is passed through; one that doesn't exist returns no entries (section 3, `Namespace`).
+
+### 6.8 `open_directory` on unusual paths (V4)
+| Path | Result |
+|------|--------|
+| Missing | `-ENOENT` |
+| A regular file | `-ENOTDIR` |
+| An empty folder | Opens; no entries |
+| A folder with only a garbage `*.journal` file | Opens; no entries, no error |
+| A folder the caller cannot read | `-EACCES` |
+
+### 6.9 journald in the test containers (V5)
+journald runs in an unprivileged container without systemd as PID 1, for the default namespace and for named namespaces (`systemd-journald <namespace>`), with two conditions:
+- `/run` must be a tmpfs, as on a real system. Otherwise journald refuses to delete its runtime journal from a disk file system ("we can't allow that") and keeps writing there.
+- The default namespace starts in `/run/log/journal` and moves to `/var/log/journal` only when asked to flush; the harness sends SIGUSR1, which `systemd-journal-flush.service` would do on a real system. Named namespaces write to `/var` directly.
+
+Then: entries sent to the native sockets appear; 20 000 entries sent at once all arrive with `RateLimitIntervalSec=0`; SIGUSR2 rotates (an archived `system@….journal` appears, and new entries go to a new file); `systemd-tmpfiles --create --prefix /var/log/journal` gives the folders the `systemd-journal` group (mode 2755, files 640 plus ACLs). strace works without extra capabilities. Valgrind's `--track-fds=yes` reports an fd left open, but only Valgrind 3.27 (in the 261 image) turns that into a failing exit code with `--error-exitcode`; 3.15 and 3.22 exit 0.
+
+### 6.10 Permissions (V6)
+Entries were written by root and by an unprivileged user, then counted as that user.
+
+| Opened with | Without group | With `systemd-journal` group |
+|-------------|---------------|-------------------------------|
+| `LOCAL_ONLY \| SYSTEM` (`open_system`) | root's: 0; own: 0 | root's: all; own: 0 |
+| `LOCAL_ONLY` | root's: 0; own: all | root's: all; own: all |
+| `LOCAL_ONLY \| CURRENT_USER` | root's: 0; own: all | root's: 0; own: all |
+
+The user's own entries are in `user-<uid>.journal`. 4.7 states the consequence.
+
+### 6.11 The journal fd (V7, V16, V18)
+- `sd_journal_get_fd` returns an inotify fd with `O_NONBLOCK` and `FD_CLOEXEC` set; `sd_journal_get_events` returns `POLLIN`.
+- `sd_journal_get_timeout` returns `UINT64_MAX` (no deadline) for files on a local file system. Per the source (v245 and v255), it returns a finite deadline only when a journal file is on a network file system, which an unprivileged container cannot mount; that path cannot be exercised in the test containers.
+- The fd keeps its number and stays open while files are added, rotated (renamed to an archive name, new file created) and deleted, and is closed by `sd_journal_close`.
+- A file moved into the folder after `get_fd` but before the first wait makes the fd readable, and its entries are returned after `sd_journal_process`.
+- If `get_fd` is called only after a file was moved in, no event is pending, but the file's entries are returned anyway: setting up the watches rescans the folders.
+
+### 6.12 Seeks (V9, V17)
+Fixture for V17: boot A, entries A-0 to A-4 (realtime +0 to +4 s, monotonic 1 to 5 s); boot B, entries B-0 to B-4 (realtime +100 to +104 s, monotonic 1 to 5 s).
+- A freshly opened handle starts at the head.
+- `seek_realtime_usec`: the first entry at or after the time, continuing across boots; exact, between two entries, before the first and between the boots all behave so; after the last entry nothing is returned.
+- `seek_cursor`: a malformed cursor (`garbage`, empty, all fields empty) gives `-EINVAL` and leaves the position unchanged (at the head). A well-formed cursor that no entry has (one from another journal) is accepted, and reading continues at the position in time it names.
+- `seek_monotonic_usec` continues into later boots: from boot A at 3.5 s it returns A-3, A-4, then B-0 to B-4. Its edge cases differ between versions:
+
+| `seek_monotonic_usec` to | 245 | 255 | 261 |
+|--------------------------|-----|-----|-----|
+| Boot A, after its last entry | nothing | **everything, from the head** | B-0 to B-4 |
+| A boot ID no entry has | everything, from the head | everything, from the head | nothing |
+
+Consequence: the design's original meaning for `SeekTo::Monotonic`, "first entry at or after this time within the given boot", is not what libsystemd does on any version, and its edge cases differ by version. By the owner's decision, `SeekTo::Monotonic` now continues into later boots, and the library resolves the seek itself so that no version difference shows (4.3a, 6.18).
+
+### 6.13 Appends to an existing file (V10)
+Entries appended by a running `systemd-journal-remote` (stdin kept open) make the reader's fd readable within the 5 s wait, and are returned after `sd_journal_process`.
+
+### 6.14 Truncated files (V11, V15)
+- Truncated before opening, to any size from 0 bytes to 8 bytes short of the full file: opening succeeds, no entries are returned, no error, no crash.
+- Truncated while a reader has it mapped and is reading: the reader is killed by **SIGBUS** on 245 and 261 (3 runs out of 3 each). On 255 the reader simply finds no further entries, without an error (3 out of 3).
+
+### 6.15 Errors after `fork()` (V13)
+In a forked child, every call on the parent's handle fails with `-ECHILD`: `next`, `get_cursor`, `get_data`, `seek_head`, `process`, on every repetition. The read position cannot be read at all. The parent's handle is unaffected. Consequence: D12's rule ends the stream after the second error (both positions are "no current entry").
+
+### 6.16 Matches in several batches (V14)
+Matches added in separate groups, as several `add_filter` calls would add them, combine exactly like one group: same field OR, different fields AND, in any order. `add_filter` calls therefore combine as if they were one `Filter`.
+
+### 6.17 Large values (V19)
+Entries with a field whose `NAME=value` data is 1 KiB, 64 KiB − 1, 64 KiB, 64 KiB + 1, 100 KiB and 1 MiB, read with the default data threshold (65 536 on every version) and with threshold 0.
+
+| File | 245 | 255, 261 |
+|------|-----|----------|
+| Uncompressed | whole | whole |
+| LZ4 | whole | whole |
+| ZSTD | (245 cannot write it) | whole |
+| XZ | **cut to exactly 65 536 bytes** above the threshold, as a correct prefix; whole with threshold 0 | whole |
+
+- Per the source: LZ4 decompression ignores the threshold on both 245 and 255, and 255's reader ignores the threshold for every algorithm (it calls `decompress_blob(..., 0)`). Only 245 with XZ honours it, and its XZ code stops at or after the threshold, never before.
+- The XZ file was written by 255 without the compact format and without keyed hashes (`SYSTEMD_JOURNAL_COMPACT=0`, `SYSTEMD_JOURNAL_KEYED_HASH=0`); 245 skips files that use either.
+
+Consequence: the `may_be_truncated()` rule (section 3, "Large values") is sound on every version: a value that was cut is exactly as long as the threshold. In practice only XZ-compressed journals read with 245 are ever cut, and on 255 and later `field_whole()` costs nothing extra, since every read is whole.
+
+### 6.18 Monotonic seeks resolved to an entry (V20)
+The sequence of 4.3a, run on the V17 fixture. Every case gave the expected result on 245, 255 and 261:
+
+| Seek | Caller's filter | Result |
+|------|-----------------|--------|
+| Boot A, 3.5 s | none | A-3, A-4, B-0 to B-4 |
+| Boot B, 0 s | none | B-0 to B-4 |
+| Boot B, 2 s | none | B-1 to B-4 |
+| Boot A, 9 s (past A's last entry) | none | B-0 to B-4 |
+| Boot B, 9 s (past B's last entry) | none | nothing |
+| A boot ID no entry has | none | detected as "boot has no entries" (then handled as `Tail`) |
+| Boot A, 3.5 s | `MESSAGE=A-4` or `MESSAGE=B-1` | A-4, B-1 |
+| Boot A, 9 s | `MESSAGE=B-1` | B-1 |
+| Boot A, 9 s | `MESSAGE=A-4` or `MESSAGE=B-1` | B-1 |
+
+The first version of step 4 skipped the first entry after the cursor unconditionally whenever the target was "just after" the boot's last entry. It lost B-1 in the "boot A, 9 s, filter `MESSAGE=B-1`" case on all three versions, which is why step 4 checks the entry with `sd_journal_test_cursor`.
 
 ## 7. Testing
 - Development host is macOS; the crate is Linux-only (`#[cfg(target_os = "linux")]`). Tests run in Linux containers and in Linux CI, on systemd 245, 255 and the newest Ubuntu release (PLAN.md section 3).
-- Fixture journal files are generated with `systemd-journal-remote` from export-format input (see `verification/make-journal.sh`).
+- Fixture journal files are generated with `systemd-journal-remote` from export-format input, inside each test container (4.8; see the `_make-journal` recipe and `verification/common.h`).
 - Rotation test: follow a live journal, force rotation by sending SIGUSR2 to journald (`journalctl --rotate` needs systemd as PID 1, which the test containers don't run), check no entries are lost.
