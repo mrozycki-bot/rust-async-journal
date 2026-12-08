@@ -118,8 +118,14 @@ impl FixtureBuilder {
         for i in 0..count {
             let unit = if i % 2 == 0 { "a.service" } else { "b.service" };
             builder = builder.entry(&[
-                ("__REALTIME_TIMESTAMP", (first_usec + i * 1_000_000).to_string().as_bytes()),
-                ("__MONOTONIC_TIMESTAMP", (1_000_000 + i * 1_000_000).to_string().as_bytes()),
+                (
+                    "__REALTIME_TIMESTAMP",
+                    (first_usec + i * 1_000_000).to_string().as_bytes(),
+                ),
+                (
+                    "__MONOTONIC_TIMESTAMP",
+                    (1_000_000 + i * 1_000_000).to_string().as_bytes(),
+                ),
                 ("_BOOT_ID", STANDARD_BOOT.as_bytes()),
                 ("MESSAGE", format!("{tag}-{i}").as_bytes()),
                 ("PRIORITY", (i % 8).to_string().as_bytes()),

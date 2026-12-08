@@ -32,7 +32,11 @@ fn child_reports_its_environment() {
 
 #[test]
 fn a_child_gets_the_environment_it_was_given() {
-    let output = run_child("child_reports_its_environment", &[("EXTRA_FOR_CHILD", "yes")], None);
+    let output = run_child(
+        "child_reports_its_environment",
+        &[("EXTRA_FOR_CHILD", "yes")],
+        None,
+    );
     assert!(output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("CHILD-ENV=Some(\"yes\")"), "{stdout}");
@@ -42,26 +46,47 @@ fn a_child_gets_the_environment_it_was_given() {
 fn child_reports_its_uid() {
     child_only!();
     let status = std::fs::read_to_string("/proc/self/status").unwrap();
-    let uid_line = status.lines().find(|line| line.starts_with("Uid:")).unwrap();
+    let uid_line = status
+        .lines()
+        .find(|line| line.starts_with("Uid:"))
+        .unwrap();
     println!("CHILD-UID={}", uid_line.split_whitespace().nth(1).unwrap());
 }
 
 #[test]
 #[ignore = "needs the test container; run just test"]
 fn a_child_can_run_as_the_unprivileged_user() {
-    let tester_uid = std::process::Command::new("id").args(["-u", "tester"]).output().unwrap();
-    let tester_uid = String::from_utf8(tester_uid.stdout).unwrap().trim().to_owned();
+    let tester_uid = std::process::Command::new("id")
+        .args(["-u", "tester"])
+        .output()
+        .unwrap();
+    let tester_uid = String::from_utf8(tester_uid.stdout)
+        .unwrap()
+        .trim()
+        .to_owned();
     let output = run_child("child_reports_its_uid", &[], Some("tester"));
-    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains(&format!("CHILD-UID={tester_uid}")), "{stdout}");
+    assert!(
+        stdout.contains(&format!("CHILD-UID={tester_uid}")),
+        "{stdout}"
+    );
     assert_ne!(tester_uid, "0");
 }
 
 #[test]
 fn the_fixture_builder_writes_plain_and_binary_safe_values() {
     let export = FixtureBuilder::new()
-        .entry(&[("MESSAGE", b"plain"), ("BINARY", b"a\nb"), ("RAW", &[0xff, 0x00, b'=']), ("EMPTY", b"")])
+        .entry(&[
+            ("MESSAGE", b"plain"),
+            ("BINARY", b"a\nb"),
+            ("RAW", &[0xff, 0x00, b'=']),
+            ("EMPTY", b""),
+        ])
         .export_format();
     let mut expected = Vec::new();
     expected.extend_from_slice(b"MESSAGE=plain\n");
@@ -76,7 +101,8 @@ fn the_fixture_builder_writes_plain_and_binary_safe_values() {
 #[ignore = "needs the test container; run just test"]
 fn the_fixture_builder_makes_a_journal_file() {
     let dir = tempfile::tempdir().unwrap();
-    FixtureBuilder::standard("harness", 10, 1_000_000_000_000_000).write(dir.path(), "test.journal");
+    FixtureBuilder::standard("harness", 10, 1_000_000_000_000_000)
+        .write(dir.path(), "test.journal");
     let bytes = std::fs::read(dir.path().join("test.journal")).unwrap();
     assert_eq!(bytes.get(..8), Some(&b"LPKSHHRH"[..]));
     let contains = |needle: &[u8]| bytes.windows(needle.len()).any(|window| window == needle);

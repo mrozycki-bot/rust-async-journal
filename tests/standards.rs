@@ -453,7 +453,7 @@ fn rule_4_allow_comments(files: &[SourceFile]) -> Vec<String> {
             let commented = line
                 .checked_sub(1)
                 .and_then(|above| raw_lines.get(above))
-                .map_or(false, |text| is_plain_comment(text));
+                .is_some_and(|text| is_plain_comment(text));
             if !commented {
                 violations.push(format!(
                     "{}:{}: an `allow` attribute has no `//` comment directly above it",
@@ -489,10 +489,7 @@ fn rule_5_unsafe_placement(files: &[SourceFile]) -> Vec<String> {
             .collect::<Vec<_>>();
         if file.path == "src/sys/mod.rs" {
             if !allows_unsafe_code.iter().any(|a| a.inner) {
-                violations.push(format!(
-                    "{}: has no `#![allow(unsafe_code)]`",
-                    file.path
-                ));
+                violations.push(format!("{}: has no `#![allow(unsafe_code)]`", file.path));
             }
         } else {
             for attribute in allows_unsafe_code {
@@ -529,7 +526,7 @@ fn rule_6_allow_panic(files: &[SourceFile]) -> Vec<String> {
                     !normalized
                         .get(at + found.len()..)
                         .and_then(|rest| rest.chars().next())
-                        .map_or(false, is_ident)
+                        .is_some_and(is_ident)
                 });
             if !names_panic {
                 continue;
@@ -582,10 +579,9 @@ const ALLOWED_IGNORE: &str = r#"#[ignore = "needs the test container; run just t
 
 fn rule_7_ignore(files: &[SourceFile]) -> Vec<String> {
     let mut violations = Vec::new();
-    for file in files
-        .iter()
-        .filter(|f| f.path.ends_with(".rs") && (f.path.starts_with("src/") || f.path.starts_with("tests/")))
-    {
+    for file in files.iter().filter(|f| {
+        f.path.ends_with(".rs") && (f.path.starts_with("src/") || f.path.starts_with("tests/"))
+    }) {
         let code = code_only(&file.text);
         for attribute in attributes(&code) {
             if !has_word(attribute.text(&code), "ignore") {
@@ -715,7 +711,9 @@ fn rule_8_lint_configuration(
                 ));
             }
             for line in stray {
-                violations.push(format!("Cargo.toml: lints configured outside [lints]: {line}"));
+                violations.push(format!(
+                    "Cargo.toml: lints configured outside [lints]: {line}"
+                ));
             }
         }
     }
@@ -746,8 +744,10 @@ fn rule_8_lint_configuration(
                 .map(|line| without_whitespace(strip_toml_comment(line)))
                 .filter(|line| !line.is_empty())
                 .collect();
-            let expected: BTreeSet<String> =
-                CLIPPY_TOML_ENTRIES.iter().map(|e| (*e).to_owned()).collect();
+            let expected: BTreeSet<String> = CLIPPY_TOML_ENTRIES
+                .iter()
+                .map(|e| (*e).to_owned())
+                .collect();
             if entries != expected {
                 violations.push(format!(
                     "clippy.toml: must hold exactly the four test exemptions, found {entries:?}"
@@ -757,10 +757,8 @@ fn rule_8_lint_configuration(
     }
     for path in paths {
         let name = path.rsplit('/').next().unwrap_or(path);
-        let forbidden = matches!(
-            name,
-            ".clippy.toml" | "rustfmt.toml" | ".rustfmt.toml"
-        ) || (name == "clippy.toml" && path != "clippy.toml")
+        let forbidden = matches!(name, ".clippy.toml" | "rustfmt.toml" | ".rustfmt.toml")
+            || (name == "clippy.toml" && path != "clippy.toml")
             || path.starts_with(".cargo/")
             || path.contains("/.cargo/");
         if forbidden {
@@ -851,27 +849,44 @@ fn yaml_needs(lines: &[YamlLine], index: usize) -> BTreeSet<String> {
     names
 }
 
-const ALLOWED_ACTIONS: [&str; 3] = ["actions/checkout", "actions/cache", "taiki-e/install-action"];
+const ALLOWED_ACTIONS: [&str; 3] = [
+    "actions/checkout",
+    "actions/cache",
+    "taiki-e/install-action",
+];
 
 fn rule_9_workflow(name: &str, text: &str, is_ci: bool) -> Vec<String> {
     let mut violations = Vec::new();
-    let mut fail = |line: usize, message: &str| violations.push(format!("{name}:{line}: {message}"));
+    let mut fail =
+        |line: usize, message: &str| violations.push(format!("{name}:{line}: {message}"));
     let lines = yaml_lines(text);
 
     // permissions: contents: read, at the top level.
-    match lines.iter().position(|l| l.indent == 0 && l.text == "permissions:") {
+    match lines
+        .iter()
+        .position(|l| l.indent == 0 && l.text == "permissions:")
+    {
         None => fail(1, "no top-level `permissions:`"),
         Some(index) => {
-            let children: Vec<&str> = yaml_block(&lines, index).iter().map(|l| l.text.as_str()).collect();
+            let children: Vec<&str> = yaml_block(&lines, index)
+                .iter()
+                .map(|l| l.text.as_str())
+                .collect();
             if children != ["contents: read"] {
-                fail(lines[index].number, "`permissions:` must be exactly `contents: read`");
+                fail(
+                    lines[index].number,
+                    "`permissions:` must be exactly `contents: read`",
+                );
             }
         }
     }
 
     // Every job has timeout-minutes.
     let mut job_names = Vec::new();
-    match lines.iter().position(|l| l.indent == 0 && l.text == "jobs:") {
+    match lines
+        .iter()
+        .position(|l| l.indent == 0 && l.text == "jobs:")
+    {
         None => fail(1, "no `jobs:`"),
         Some(jobs_index) => {
             let jobs = yaml_block(&lines, jobs_index);
@@ -884,14 +899,15 @@ fn rule_9_workflow(name: &str, text: &str, is_ci: bool) -> Vec<String> {
                 let body = yaml_block(jobs, offset);
                 let has_timeout = body.iter().any(|l| {
                     l.indent == job_indent + 2
-                        && l.text
-                            .strip_prefix("timeout-minutes:")
-                            .map_or(false, |v| {
-                                !v.trim().is_empty() && v.trim().chars().all(|c| c.is_ascii_digit())
-                            })
+                        && l.text.strip_prefix("timeout-minutes:").is_some_and(|v| {
+                            !v.trim().is_empty() && v.trim().chars().all(|c| c.is_ascii_digit())
+                        })
                 });
                 if !has_timeout {
-                    fail(job.number, &format!("job `{}` has no `timeout-minutes`", job.text));
+                    fail(
+                        job.number,
+                        &format!("job `{}` has no `timeout-minutes`", job.text),
+                    );
                 }
             }
         }
@@ -908,12 +924,17 @@ fn rule_9_workflow(name: &str, text: &str, is_ci: bool) -> Vec<String> {
                 .iter()
                 .any(|a| action == *a || action.starts_with(&format!("{a}/")));
             if !pinned {
-                fail(line.number, &format!("`uses: {value}` is not pinned to a 40-character commit SHA"));
+                fail(
+                    line.number,
+                    &format!("`uses: {value}` is not pinned to a 40-character commit SHA"),
+                );
             }
             if !allowed {
                 fail(
                     line.number,
-                    &format!("`uses: {action}` is not checkout, the just installer or actions/cache"),
+                    &format!(
+                        "`uses: {action}` is not checkout, the just installer or actions/cache"
+                    ),
                 );
             }
         }
@@ -948,11 +969,15 @@ fn rule_9_workflow(name: &str, text: &str, is_ci: bool) -> Vec<String> {
             Some(index) => {
                 let triggers = yaml_block(&lines, index);
                 for trigger in ["pull_request", "push", "merge_group", "workflow_dispatch"] {
-                    let position = triggers
-                        .iter()
-                        .position(|l| l.text == format!("{trigger}:") || l.text.starts_with(&format!("{trigger}:")));
+                    let position = triggers.iter().position(|l| {
+                        l.text == format!("{trigger}:")
+                            || l.text.starts_with(&format!("{trigger}:"))
+                    });
                     let Some(position) = position else {
-                        fail(lines[index].number, &format!("ci.yml lacks the `{trigger}` trigger"));
+                        fail(
+                            lines[index].number,
+                            &format!("ci.yml lacks the `{trigger}` trigger"),
+                        );
                         continue;
                     };
                     if trigger == "pull_request" || trigger == "push" {
@@ -964,7 +989,10 @@ fn rule_9_workflow(name: &str, text: &str, is_ci: bool) -> Vec<String> {
                                     && yaml_block(body, i).iter().any(|b| b.text == "- main"))
                         });
                         if !on_main {
-                            fail(triggers[position].number, &format!("`{trigger}` must be limited to `branches: [main]`"));
+                            fail(
+                                triggers[position].number,
+                                &format!("`{trigger}` must be limited to `branches: [main]`"),
+                            );
                         }
                     }
                 }
@@ -993,7 +1021,10 @@ fn rule_9_workflow(name: &str, text: &str, is_ci: bool) -> Vec<String> {
                     }
                 }
                 if !body.iter().any(|l| l.text == "if: always()") {
-                    fail(jobs[ok_index].number, "`ci-ok` must run with `if: always()`");
+                    fail(
+                        jobs[ok_index].number,
+                        "`ci-ok` must run with `if: always()`",
+                    );
                 }
             }
         }
@@ -1008,10 +1039,10 @@ fn rule_9_workflows(files: &[SourceFile]) -> Vec<String> {
             violations.push(format!("{required} is missing"));
         }
     }
-    for file in files
-        .iter()
-        .filter(|f| f.path.starts_with(".github/workflows/") && (f.path.ends_with(".yml") || f.path.ends_with(".yaml")))
-    {
+    for file in files.iter().filter(|f| {
+        f.path.starts_with(".github/workflows/")
+            && (f.path.ends_with(".yml") || f.path.ends_with(".yaml"))
+    }) {
         violations.extend(rule_9_workflow(
             &file.path,
             &file.text,
@@ -1053,7 +1084,10 @@ fn known_crash_list(corrupt_rs: &str) -> Option<String> {
     Some(without_whitespace(code.get(open + 1..close)?))
 }
 
-fn rule_11_approved_lists(corrupt_rs: Option<&str>, suppression_files: &[SourceFile]) -> Vec<String> {
+fn rule_11_approved_lists(
+    corrupt_rs: Option<&str>,
+    suppression_files: &[SourceFile],
+) -> Vec<String> {
     let mut violations = Vec::new();
     if let Some(text) = corrupt_rs {
         match known_crash_list(text) {
@@ -1077,7 +1111,8 @@ fn rule_11_approved_lists(corrupt_rs: Option<&str>, suppression_files: &[SourceF
     }
     if suppressions != APPROVED_SUPPRESSIONS {
         violations.push(
-            "a Valgrind suppression file has entries that tests/standards.rs does not approve".to_owned(),
+            "a Valgrind suppression file has entries that tests/standards.rs does not approve"
+                .to_owned(),
         );
     }
     violations
@@ -1090,10 +1125,9 @@ const CHILD_VARIABLE: &str = "ASYNC_JOURNAL_CHILD";
 
 fn rule_12_child_variable(files: &[SourceFile]) -> Vec<String> {
     let mut violations = Vec::new();
-    for file in files
-        .iter()
-        .filter(|f| f.path.ends_with(".rs") && (f.path.starts_with("src/") || f.path.starts_with("tests/")))
-    {
+    for file in files.iter().filter(|f| {
+        f.path.ends_with(".rs") && (f.path.starts_with("src/") || f.path.starts_with("tests/"))
+    }) {
         let code = lex(&file.text, true);
         let mut macro_ranges = Vec::new();
         if let Some(at) = code.find("macro_rules! child_only") {
@@ -1104,11 +1138,15 @@ fn rule_12_child_variable(files: &[SourceFile]) -> Vec<String> {
             }
         }
         for (offset, _) in code.match_indices(CHILD_VARIABLE) {
-            let inside_macro = macro_ranges.iter().any(|(open, close)| *open < offset && offset < *close);
+            let inside_macro = macro_ranges
+                .iter()
+                .any(|(open, close)| *open < offset && offset < *close);
             // Setting the variable for a child (`.env("ASYNC_JOURNAL_CHILD", ..)`) is not
             // reading it.
             let before = code.get(..offset).unwrap_or("").trim_end();
-            let is_setting = before.strip_suffix('"').map_or(false, |b| b.trim_end().ends_with(".env("));
+            let is_setting = before
+                .strip_suffix('"')
+                .is_some_and(|b| b.trim_end().ends_with(".env("));
             if !inside_macro && !is_setting {
                 violations.push(format!(
                     "{}:{}: {CHILD_VARIABLE} is read outside the child_only! macro",
@@ -1141,7 +1179,9 @@ fn rule_13_pins(
     let (Some(toolchain_toml), Some(dockerfile), Some(justfile), Some(cargo_toml)) =
         (toolchain_toml, dockerfile, justfile, cargo_toml)
     else {
-        return vec!["rust-toolchain.toml, docker/Dockerfile, justfile or Cargo.toml is missing".to_owned()];
+        return vec![
+            "rust-toolchain.toml, docker/Dockerfile, justfile or Cargo.toml is missing".to_owned(),
+        ];
     };
     match quoted_value(toolchain_toml, "channel") {
         None => violations.push("rust-toolchain.toml has no `channel`".to_owned()),
@@ -1171,16 +1211,22 @@ fn rule_13_pins(
                 ));
             }
             if !dockerfile.contains(&format!("toolchain install {msrv} ")) {
-                violations.push(format!("docker/Dockerfile does not install toolchain {msrv}"));
+                violations.push(format!(
+                    "docker/Dockerfile does not install toolchain {msrv}"
+                ));
             }
         }
-        _ => violations.push("justfile msrv_toolchain or Cargo.toml rust-version is missing".to_owned()),
+        _ => violations
+            .push("justfile msrv_toolchain or Cargo.toml rust-version is missing".to_owned()),
     }
     match cargo_lock {
         None => violations.push("Cargo.lock is missing: it is committed (`just lock`)".to_owned()),
         Some(lock) => {
             if !lock.lines().any(|l| l == "version = 3") {
-                violations.push("Cargo.lock is not format version 3, which Cargo 1.74 reads (`just lock`)".to_owned());
+                violations.push(
+                    "Cargo.lock is not format version 3, which Cargo 1.74 reads (`just lock`)"
+                        .to_owned(),
+                );
             }
         }
     }
@@ -1202,22 +1248,34 @@ fn repo_rule_1_has_no_rustfmt_configuration() {
 
 #[test]
 fn repo_rule_4_every_allow_has_a_comment() {
-    assert_clean("rule 4 (allow comments)", rule_4_allow_comments(&repo_files_with_extension("rs")));
+    assert_clean(
+        "rule 4 (allow comments)",
+        rule_4_allow_comments(&repo_files_with_extension("rs")),
+    );
 }
 
 #[test]
 fn repo_rule_5_unsafe_only_in_sys() {
-    assert_clean("rule 5 (unsafe)", rule_5_unsafe_placement(&repo_files_with_extension("rs")));
+    assert_clean(
+        "rule 5 (unsafe)",
+        rule_5_unsafe_placement(&repo_files_with_extension("rs")),
+    );
 }
 
 #[test]
 fn repo_rule_6_allow_panic_only_on_new_static() {
-    assert_clean("rule 6 (allow clippy::panic)", rule_6_allow_panic(&repo_files_with_extension("rs")));
+    assert_clean(
+        "rule 6 (allow clippy::panic)",
+        rule_6_allow_panic(&repo_files_with_extension("rs")),
+    );
 }
 
 #[test]
 fn repo_rule_7_ignore_has_the_one_allowed_form() {
-    assert_clean("rule 7 (#[ignore])", rule_7_ignore(&repo_files_with_extension("rs")));
+    assert_clean(
+        "rule 7 (#[ignore])",
+        rule_7_ignore(&repo_files_with_extension("rs")),
+    );
 }
 
 #[test]
@@ -1243,7 +1301,10 @@ fn repo_rule_9_workflows() {
 
 #[test]
 fn repo_rule_10_no_shell_scripts() {
-    assert_clean("rule 10 (no shell scripts)", rule_10_no_shell_scripts(&repo_paths()));
+    assert_clean(
+        "rule 10 (no shell scripts)",
+        rule_10_no_shell_scripts(&repo_paths()),
+    );
 }
 
 #[test]
@@ -1257,7 +1318,10 @@ fn repo_rule_11_approved_lists() {
 
 #[test]
 fn repo_rule_12_child_variable() {
-    assert_clean("rule 12 (ASYNC_JOURNAL_CHILD)", rule_12_child_variable(&repo_files_with_extension("rs")));
+    assert_clean(
+        "rule 12 (ASYNC_JOURNAL_CHILD)",
+        rule_12_child_variable(&repo_files_with_extension("rs")),
+    );
 }
 
 #[test]
@@ -1292,7 +1356,10 @@ fn lexer_blanks_comments_and_literals_and_keeps_offsets() {
     assert!(code.contains("let b ="));
     assert!(code.contains("let l: &'static str"));
     // Lifetimes are not character literals.
-    assert!(has_word(&code_only("fn f<'a>(x: &'a u8) { unsafe {} }"), "unsafe"));
+    assert!(has_word(
+        &code_only("fn f<'a>(x: &'a u8) { unsafe {} }"),
+        "unsafe"
+    ));
     assert!(has_word(&code_only("let c = 'u'; unsafe {}"), "unsafe"));
 }
 
@@ -1305,7 +1372,10 @@ fn lexer_keeps_strings_when_asked() {
 
 #[test]
 fn find_word_respects_identifier_boundaries() {
-    assert_eq!(find_word("unsafe_code unsafe x_unsafe unsafe", "unsafe"), vec![12, 28]);
+    assert_eq!(
+        find_word("unsafe_code unsafe x_unsafe unsafe", "unsafe"),
+        vec![12, 28]
+    );
 }
 
 #[test]
@@ -1321,7 +1391,10 @@ fn rule_4_samples() {
         "// why\n#[derive(Debug)]\nstruct S;\n#[allow(dead_code)]\nfn f() {}\n",
     ];
     for sample in bad {
-        assert!(!rule_4_allow_comments(&rs("src/x.rs", sample)).is_empty(), "accepted:\n{sample}");
+        assert!(
+            !rule_4_allow_comments(&rs("src/x.rs", sample)).is_empty(),
+            "accepted:\n{sample}"
+        );
     }
     let good = [
         "// why\n#[allow(dead_code)]\nfn f() {}\n",
@@ -1333,7 +1406,11 @@ fn rule_4_samples() {
         "// why\n#[allow(a)]\n#[allow(b)]\nfn f() {}\n",
     ];
     for sample in good {
-        assert_eq!(rule_4_allow_comments(&rs("src/x.rs", sample)), Vec::<String>::new(), "rejected:\n{sample}");
+        assert_eq!(
+            rule_4_allow_comments(&rs("src/x.rs", sample)),
+            Vec::<String>::new(),
+            "rejected:\n{sample}"
+        );
     }
 }
 
@@ -1343,18 +1420,36 @@ fn rule_5_samples() {
         rs("src/lib.rs", "pub fn f() { unsafe { g() } }\n"),
         rs("src/entry.rs", "unsafe impl Send for X {}\n"),
         rs("src/entry.rs", "// why\n#![allow(unsafe_code)]\n"),
-        rs("src/sys/other.rs", "// why\n#[allow(unsafe_code)]\nfn f() {}\n"),
+        rs(
+            "src/sys/other.rs",
+            "// why\n#[allow(unsafe_code)]\nfn f() {}\n",
+        ),
         rs("src/sys/mod.rs", "mod ffi;\n"),
-        rs("src/sys/mod.rs", "// why\n#[allow(unsafe_code)]\nmod ffi;\n"),
+        rs(
+            "src/sys/mod.rs",
+            "// why\n#[allow(unsafe_code)]\nmod ffi;\n",
+        ),
     ];
     for files in bad_files {
-        assert!(!rule_5_unsafe_placement(&files).is_empty(), "accepted: {files:?}");
+        assert!(
+            !rule_5_unsafe_placement(&files).is_empty(),
+            "accepted: {files:?}"
+        );
     }
     let good = vec![
-        source("src/lib.rs", "// no unsafe here\nfn f() { let s = \"unsafe\"; }\n#![allow(unsafe_code_x)]\n"),
-        source("src/sys/mod.rs", "// why\n#![allow(unsafe_code)]\nfn f() { unsafe { g() } }\n"),
+        source(
+            "src/lib.rs",
+            "// no unsafe here\nfn f() { let s = \"unsafe\"; }\n#![allow(unsafe_code_x)]\n",
+        ),
+        source(
+            "src/sys/mod.rs",
+            "// why\n#![allow(unsafe_code)]\nfn f() { unsafe { g() } }\n",
+        ),
         source("src/sys/ffi.rs", "pub unsafe fn f() {}\n"),
-        source("tests/fork.rs", "// why\n#![allow(unsafe_code)]\nfn f() { unsafe { g() } }\n"),
+        source(
+            "tests/fork.rs",
+            "// why\n#![allow(unsafe_code)]\nfn f() { unsafe { g() } }\n",
+        ),
     ];
     assert_eq!(rule_5_unsafe_placement(&good), Vec::<String>::new());
 }
@@ -1369,7 +1464,10 @@ fn rule_6_samples() {
         "// why\n#![allow(clippy::panic, clippy::unwrap_used)]\n",
     ];
     for sample in bad {
-        assert!(!rule_6_allow_panic(&rs("src/field_name.rs", sample)).is_empty(), "accepted:\n{sample}");
+        assert!(
+            !rule_6_allow_panic(&rs("src/field_name.rs", sample)).is_empty(),
+            "accepted:\n{sample}"
+        );
     }
     let good = [
         "pub mod __private {\n    // why\n    #[allow(clippy::panic)]\n    pub const fn new_static(s: &str) {}\n}\n",
@@ -1378,11 +1476,18 @@ fn rule_6_samples() {
         "// why\n#[allow(clippy::panic_in_result_fn)]\nfn f() {}\n",
     ];
     for sample in good {
-        assert_eq!(rule_6_allow_panic(&rs("src/field_name.rs", sample)), Vec::<String>::new(), "rejected:\n{sample}");
+        assert_eq!(
+            rule_6_allow_panic(&rs("src/field_name.rs", sample)),
+            Vec::<String>::new(),
+            "rejected:\n{sample}"
+        );
     }
     // Test code outside src/ is not library code.
     assert_eq!(
-        rule_6_allow_panic(&rs("tests/x.rs", "// why\n#[allow(clippy::panic)]\nfn f() {}\n")),
+        rule_6_allow_panic(&rs(
+            "tests/x.rs",
+            "// why\n#[allow(clippy::panic)]\nfn f() {}\n"
+        )),
         Vec::<String>::new()
     );
 }
@@ -1397,8 +1502,14 @@ fn rule_7_samples() {
         "#[ignore(\n    reason\n)]\nfn t() {}\n",
     ];
     for sample in bad {
-        assert!(!rule_7_ignore(&rs("tests/x.rs", sample)).is_empty(), "accepted:\n{sample}");
-        assert!(!rule_7_ignore(&rs("src/x.rs", sample)).is_empty(), "accepted in src:\n{sample}");
+        assert!(
+            !rule_7_ignore(&rs("tests/x.rs", sample)).is_empty(),
+            "accepted:\n{sample}"
+        );
+        assert!(
+            !rule_7_ignore(&rs("src/x.rs", sample)).is_empty(),
+            "accepted in src:\n{sample}"
+        );
     }
     let good = [
         "#[test]\n#[ignore = \"needs the test container; run just test\"]\nfn t() {}\n",
@@ -1406,7 +1517,11 @@ fn rule_7_samples() {
         "#[derive(Debug)]\nstruct Ignored;\n",
     ];
     for sample in good {
-        assert_eq!(rule_7_ignore(&rs("tests/x.rs", sample)), Vec::<String>::new(), "rejected:\n{sample}");
+        assert_eq!(
+            rule_7_ignore(&rs("tests/x.rs", sample)),
+            Vec::<String>::new(),
+            "rejected:\n{sample}"
+        );
     }
 }
 
@@ -1442,7 +1557,15 @@ fn rule_8(cargo: &str, lib: &str, clippy: &str, extra_paths: &[&str]) -> Vec<Str
 
 #[test]
 fn rule_8_accepts_the_exact_configuration() {
-    assert_eq!(rule_8(GOOD_CARGO_TOML, GOOD_LIB_RS, GOOD_CLIPPY_TOML, &["Cargo.toml", "clippy.toml"]), Vec::<String>::new());
+    assert_eq!(
+        rule_8(
+            GOOD_CARGO_TOML,
+            GOOD_LIB_RS,
+            GOOD_CLIPPY_TOML,
+            &["Cargo.toml", "clippy.toml"]
+        ),
+        Vec::<String>::new()
+    );
 }
 
 #[test]
@@ -1453,16 +1576,27 @@ fn rule_8_rejects_changes_to_cargo_toml() {
         format!("{GOOD_CARGO_TOML}\n[lints.clippy.extra]\nx = \"allow\"\n"),
         format!("{GOOD_CARGO_TOML}pedantic = \"deny\"\n"),
         GOOD_CARGO_TOML.replace("[lints.rust]", "[lints.rust]\nwarnings = \"allow\""),
-        GOOD_CARGO_TOML.replace("[lints.clippy]", "[lints]\nclippy.all = \"allow\"\n\n[lints.clippy]"),
+        GOOD_CARGO_TOML.replace(
+            "[lints.clippy]",
+            "[lints]\nclippy.all = \"allow\"\n\n[lints.clippy]",
+        ),
         format!("{GOOD_CARGO_TOML}\n[workspace.lints.clippy]\nall = \"allow\"\n"),
-        GOOD_CARGO_TOML.replace("[dependencies]", "[dependencies]\nlints.clippy.all = \"allow\""),
+        GOOD_CARGO_TOML.replace(
+            "[dependencies]",
+            "[dependencies]\nlints.clippy.all = \"allow\"",
+        ),
         GOOD_CARGO_TOML.replace("\"deny\"", "{ level = \"allow\" }"),
         GOOD_CARGO_TOML.replace("panic = \"deny\"", "panic = \"forbid\""),
     ];
     for cargo in changed {
-        assert!(!rule_8(&cargo, GOOD_LIB_RS, GOOD_CLIPPY_TOML, &[]).is_empty(), "accepted:\n{cargo}");
+        assert!(
+            !rule_8(&cargo, GOOD_LIB_RS, GOOD_CLIPPY_TOML, &[]).is_empty(),
+            "accepted:\n{cargo}"
+        );
     }
-    assert!(!rule_8_lint_configuration(None, Some(GOOD_LIB_RS), Some(GOOD_CLIPPY_TOML), &[]).is_empty());
+    assert!(
+        !rule_8_lint_configuration(None, Some(GOOD_LIB_RS), Some(GOOD_CLIPPY_TOML), &[]).is_empty()
+    );
 }
 
 #[test]
@@ -1474,17 +1608,30 @@ fn rule_8_rejects_changes_to_lib_rs_and_clippy_toml_and_extra_files() {
         "#![warn(clippy::arithmetic_side_effects)]\n#![doc(test(attr(deny(warnings))))]\n",
         "#[deny(clippy::arithmetic_side_effects)]\n#![doc(test(attr(deny(warnings))))]\n",
     ] {
-        assert!(!rule_8(GOOD_CARGO_TOML, lib, GOOD_CLIPPY_TOML, &[]).is_empty(), "accepted:\n{lib}");
+        assert!(
+            !rule_8(GOOD_CARGO_TOML, lib, GOOD_CLIPPY_TOML, &[]).is_empty(),
+            "accepted:\n{lib}"
+        );
     }
-    let spaced_lib = "#![deny( clippy::arithmetic_side_effects )]\n#![doc(test(attr(deny(warnings))))]\n";
-    assert_eq!(rule_8(GOOD_CARGO_TOML, spaced_lib, GOOD_CLIPPY_TOML, &[]), Vec::<String>::new());
+    let spaced_lib =
+        "#![deny( clippy::arithmetic_side_effects )]\n#![doc(test(attr(deny(warnings))))]\n";
+    assert_eq!(
+        rule_8(GOOD_CARGO_TOML, spaced_lib, GOOD_CLIPPY_TOML, &[]),
+        Vec::<String>::new()
+    );
     for clippy in [
         "allow-unwrap-in-tests = true\n",
         &format!("{GOOD_CLIPPY_TOML}msrv = \"1.74\"\n"),
-        &GOOD_CLIPPY_TOML.replace("allow-panic-in-tests = true", "allow-panic-in-tests = false"),
+        &GOOD_CLIPPY_TOML.replace(
+            "allow-panic-in-tests = true",
+            "allow-panic-in-tests = false",
+        ),
         "",
     ] {
-        assert!(!rule_8(GOOD_CARGO_TOML, GOOD_LIB_RS, clippy, &[]).is_empty(), "accepted:\n{clippy}");
+        assert!(
+            !rule_8(GOOD_CARGO_TOML, GOOD_LIB_RS, clippy, &[]).is_empty(),
+            "accepted:\n{clippy}"
+        );
     }
     for extra in [
         ".clippy.toml",
@@ -1495,7 +1642,10 @@ fn rule_8_rejects_changes_to_lib_rs_and_clippy_toml_and_extra_files() {
         "sub/clippy.toml",
         "sub/.cargo/config.toml",
     ] {
-        assert!(!rule_8(GOOD_CARGO_TOML, GOOD_LIB_RS, GOOD_CLIPPY_TOML, &[extra]).is_empty(), "accepted {extra}");
+        assert!(
+            !rule_8(GOOD_CARGO_TOML, GOOD_LIB_RS, GOOD_CLIPPY_TOML, &[extra]).is_empty(),
+            "accepted {extra}"
+        );
     }
 }
 
@@ -1540,37 +1690,109 @@ jobs:
 
 #[test]
 fn rule_9_accepts_a_good_workflow() {
-    assert_eq!(rule_9_workflow("ci.yml", GOOD_CI, true), Vec::<String>::new());
+    assert_eq!(
+        rule_9_workflow("ci.yml", GOOD_CI, true),
+        Vec::<String>::new()
+    );
     // The same, with ci-ok's needs as a block list.
-    let block = GOOD_CI.replace("needs: [standards, msrv]", "needs:\n      - standards\n      - msrv");
-    assert_eq!(rule_9_workflow("ci.yml", &block, true), Vec::<String>::new());
+    let block = GOOD_CI.replace(
+        "needs: [standards, msrv]",
+        "needs:\n      - standards\n      - msrv",
+    );
+    assert_eq!(
+        rule_9_workflow("ci.yml", &block, true),
+        Vec::<String>::new()
+    );
 }
 
 #[test]
 fn rule_9_rejects_broken_workflows() {
     let broken: Vec<(&str, String)> = vec![
-        ("no permissions", GOOD_CI.replace("permissions:\n  contents: read\n", "")),
-        ("write permission", GOOD_CI.replace("contents: read", "contents: write")),
-        ("extra permission", GOOD_CI.replace("contents: read", "contents: read\n  packages: write")),
-        ("no timeout", GOOD_CI.replacen("    timeout-minutes: 30\n", "", 1)),
-        ("tag instead of sha", GOOD_CI.replace("actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1", "actions/checkout@v7")),
-        ("short sha", GOOD_CI.replace("actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1", "actions/checkout@3d3c42e")),
-        ("other action", GOOD_CI.replace("actions/checkout@3d3c", "someone/else@3d3c")),
-        ("run without just", GOOD_CI.replace("run: just check 255", "run: cargo test")),
-        ("run block without just", GOOD_CI.replace("          just msrv", "          cargo check")),
-        ("continue-on-error", GOOD_CI.replace("    steps:\n      - uses", "    continue-on-error: true\n    steps:\n      - uses")),
-        ("or true", GOOD_CI.replace("run: just check 255", "run: just check 255 || true")),
-        ("no pull_request", GOOD_CI.replace("  pull_request:\n    branches: [main]\n", "")),
-        ("pull_request any branch", GOOD_CI.replace("pull_request:\n    branches: [main]", "pull_request:")),
-        ("push other branch", GOOD_CI.replace("      - main", "      - dev")),
+        (
+            "no permissions",
+            GOOD_CI.replace("permissions:\n  contents: read\n", ""),
+        ),
+        (
+            "write permission",
+            GOOD_CI.replace("contents: read", "contents: write"),
+        ),
+        (
+            "extra permission",
+            GOOD_CI.replace("contents: read", "contents: read\n  packages: write"),
+        ),
+        (
+            "no timeout",
+            GOOD_CI.replacen("    timeout-minutes: 30\n", "", 1),
+        ),
+        (
+            "tag instead of sha",
+            GOOD_CI.replace(
+                "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+                "actions/checkout@v7",
+            ),
+        ),
+        (
+            "short sha",
+            GOOD_CI.replace(
+                "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+                "actions/checkout@3d3c42e",
+            ),
+        ),
+        (
+            "other action",
+            GOOD_CI.replace("actions/checkout@3d3c", "someone/else@3d3c"),
+        ),
+        (
+            "run without just",
+            GOOD_CI.replace("run: just check 255", "run: cargo test"),
+        ),
+        (
+            "run block without just",
+            GOOD_CI.replace("          just msrv", "          cargo check"),
+        ),
+        (
+            "continue-on-error",
+            GOOD_CI.replace(
+                "    steps:\n      - uses",
+                "    continue-on-error: true\n    steps:\n      - uses",
+            ),
+        ),
+        (
+            "or true",
+            GOOD_CI.replace("run: just check 255", "run: just check 255 || true"),
+        ),
+        (
+            "no pull_request",
+            GOOD_CI.replace("  pull_request:\n    branches: [main]\n", ""),
+        ),
+        (
+            "pull_request any branch",
+            GOOD_CI.replace("pull_request:\n    branches: [main]", "pull_request:"),
+        ),
+        (
+            "push other branch",
+            GOOD_CI.replace("      - main", "      - dev"),
+        ),
         ("no merge_group", GOOD_CI.replace("  merge_group:\n", "")),
-        ("no workflow_dispatch", GOOD_CI.replace("  workflow_dispatch:\n", "")),
-        ("ci-ok misses a job", GOOD_CI.replace("needs: [standards, msrv]", "needs: [standards]")),
-        ("ci-ok without always", GOOD_CI.replace("    if: always()\n", "")),
+        (
+            "no workflow_dispatch",
+            GOOD_CI.replace("  workflow_dispatch:\n", ""),
+        ),
+        (
+            "ci-ok misses a job",
+            GOOD_CI.replace("needs: [standards, msrv]", "needs: [standards]"),
+        ),
+        (
+            "ci-ok without always",
+            GOOD_CI.replace("    if: always()\n", ""),
+        ),
         ("no ci-ok", GOOD_CI.replace("ci-ok:", "other:")),
     ];
     for (what, text) in broken {
-        assert!(!rule_9_workflow("ci.yml", &text, true).is_empty(), "accepted ({what}):\n{text}");
+        assert!(
+            !rule_9_workflow("ci.yml", &text, true).is_empty(),
+            "accepted ({what}):\n{text}"
+        );
     }
 }
 
@@ -1590,7 +1812,11 @@ fn rule_9_needs_both_workflow_files() {
 fn rule_10_samples() {
     let bad = vec!["justfile".to_owned(), "scripts/run.sh".to_owned()];
     assert_eq!(rule_10_no_shell_scripts(&bad).len(), 1);
-    let good = vec!["justfile".to_owned(), "src/sh.rs".to_owned(), "docs/sh".to_owned()];
+    let good = vec![
+        "justfile".to_owned(),
+        "src/sh.rs".to_owned(),
+        "docs/sh".to_owned(),
+    ];
     assert!(rule_10_no_shell_scripts(&good).is_empty());
 }
 
@@ -1604,7 +1830,10 @@ fn rule_11_samples() {
     assert!(!rule_11_approved_lists(Some("fn main() {}\n"), &[]).is_empty());
     let comments_only = source("valgrind.supp", "# nothing\n\n# still nothing\n");
     assert!(rule_11_approved_lists(None, &[comments_only]).is_empty());
-    let entry = source("valgrind.supp", "{\n   libsystemd-leak\n   Memcheck:Leak\n}\n");
+    let entry = source(
+        "valgrind.supp",
+        "{\n   libsystemd-leak\n   Memcheck:Leak\n}\n",
+    );
     assert!(!rule_11_approved_lists(None, &[entry]).is_empty());
 }
 
@@ -1635,11 +1864,33 @@ fn rule_13_samples() {
     let lock = "version = 3\n";
     let rule = |t, d, j, c, l| rule_13_pins(Some(t), Some(d), Some(j), Some(c), l);
     assert!(rule(toolchain, dockerfile, justfile, cargo, Some(lock)).is_empty());
-    assert!(!rule("[toolchain]\nchannel = \"1.101.0\"\n", dockerfile, justfile, cargo, Some(lock)).is_empty());
-    assert!(!rule(toolchain, dockerfile, "msrv_toolchain := \"1.75.0\"\n", cargo, Some(lock)).is_empty());
-    assert!(!rule(toolchain, &dockerfile.replace("install 1.74.1", "install 1.74.0"), justfile, cargo, Some(lock)).is_empty());
+    assert!(!rule(
+        "[toolchain]\nchannel = \"1.101.0\"\n",
+        dockerfile,
+        justfile,
+        cargo,
+        Some(lock)
+    )
+    .is_empty());
+    assert!(!rule(
+        toolchain,
+        dockerfile,
+        "msrv_toolchain := \"1.75.0\"\n",
+        cargo,
+        Some(lock)
+    )
+    .is_empty());
+    let wrong_msrv_image = dockerfile.replace("install 1.74.1", "install 1.74.0");
+    assert!(!rule(toolchain, &wrong_msrv_image, justfile, cargo, Some(lock)).is_empty());
     assert!(!rule(toolchain, dockerfile, justfile, cargo, None).is_empty());
-    assert!(!rule(toolchain, dockerfile, justfile, cargo, Some("version = 4\n")).is_empty());
+    assert!(!rule(
+        toolchain,
+        dockerfile,
+        justfile,
+        cargo,
+        Some("version = 4\n")
+    )
+    .is_empty());
 }
 
 #[test]
