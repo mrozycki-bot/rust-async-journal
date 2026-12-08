@@ -18,6 +18,282 @@ image version:
         --build-arg BASE={{ if version == "245" { base_245 } else if version == "255" { base_255 } else if version == "latest" { base_latest } else { error("unknown image '" + version + "': use 245, 255 or latest") } }} \
         --file docker/Dockerfile docker > /dev/null
 
+# The pinned toolchain (rust-toolchain.toml), the minimum supported Rust version and the
+# nightly for AddressSanitizer; docker/Dockerfile installs exactly these.
+msrv_toolchain := "1.74.1"
+nightly_toolchain := "nightly-2026-12-07"
+
+# actionlint, pinned by digest like the base images.
+actionlint_image := "rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667"
+
+# Build the images and run the standards checks and every test in each (or only the given one); fails if any image fails.
+test version="all":
+    #!/usr/bin/env bash
+    set -uo pipefail
+    failed=""
+    for v in $(just _versions "{{ version }}"); do
+        echo "################ just test on image $v"
+        if ! just _docker "$v" ro _ci; then failed="$failed $v"; fi
+    done
+    if [ -n "$failed" ]; then echo "FAILED on image(s):$failed" >&2; exit 1; fi
+
+# Only the checks of CONTRIBUTING.md sections 1 to 4 and the #[ignore] rule of section 5, in one image.
+check version="255":
+    just _docker "{{ version }}" ro _check
+
+# Everything the ci.yml workflow runs: the tests on every image, the minimum Rust version, the libsystemd checks, the workflow lint.
+all:
+    just test
+    just msrv
+    just verify
+    just ci-lint
+
+# Run the tests that need the test container N times in a row on every image (or one); stops at the first failure.
+repeat n version="all":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    for v in $(just _versions "{{ version }}"); do
+        echo "################ just repeat {{ n }} on image $v"
+        just _docker "$v" ro _repeat "{{ n }}"
+    done
+
+# Regenerate Cargo.lock for the minimum Rust version, 1.74 (the lock file format that Cargo 1.74 reads).
+lock:
+    just _docker 255 rw _lock
+
+# Check that the crate compiles without warnings on the minimum Rust version, 1.74, in the 245 image.
+msrv:
+    just _docker 245 ro _msrv
+
+# Run the corruption fuzz test (tests/corrupt.rs) with the given number of cases, on every image (or one).
+fuzz cases="20000" version="all":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    for v in $(just _versions "{{ version }}"); do
+        echo "################ just fuzz {{ cases }} on image $v"
+        just _docker "$v" ro _fuzz "{{ cases }}"
+    done
+
+# Format all code: cargo fmt, and the compile-fail test files in tests/ui/.
+fmt:
+    just _docker 255 rw _fmt
+
+# Run the fixture, follow and corruption tests under Valgrind in the latest image; the fuzz test gets the given number of seeds.
+valgrind cases="300":
+    just _docker latest ro _valgrind "{{ cases }}"
+
+# Run only tests/fd_trace.rs (the fd lifecycle under strace) in the 255 image.
+fd-trace:
+    just _docker 255 ro _fd-trace
+
+# Run the fixture and corruption tests under AddressSanitizer, on the pinned nightly, in the 255 image.
+asan:
+    just _docker 255 ro _asan
+
+# Resolve the newest compatible dependencies (ignoring Cargo.lock), then build with -D warnings and run the tests, in the 255 image.
+test-latest-deps:
+    just _docker 255 ro _test-latest-deps
+
+# Check the GitHub Actions workflow files with actionlint (pinned Docker image).
+ci-lint:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cd "{{ justfile_directory() }}"
+    docker run --rm --volume "$PWD":/repo:ro --workdir /repo "{{ actionlint_image }}" -color .github/workflows/*.yml
+
+# On the CI host: raise fs.inotify.max_user_instances (the containers' root shares the host's limit; see _start-journald).
+ci-host-setup:
+    sudo sysctl -w fs.inotify.max_user_instances=1024
+
+# In CI: fail unless every job result in RESULTS (the JSON of the `needs` context) is `success`.
+ci-ok $results:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    all=$(printf '%s' "$results" | grep -o '"result": *"[a-z_]*"' || true)
+    if [ -z "$all" ]; then
+        echo "ci-ok: no job results found in: $results" >&2
+        exit 1
+    fi
+    echo "$all"
+    if printf '%s\n' "$all" | grep -qv '"result": *"success"'; then
+        echo "ci-ok: not every job succeeded (a skipped or cancelled job counts as a failure)." >&2
+        exit 1
+    fi
+    echo "ci-ok: every job succeeded."
+
+# For the project owner: fail unless main is protected as PLAN.md section 3.6 requires (needs admin rights and the gh CLI).
+check-branch-protection:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    api="repos/{owner}/{repo}/branches/main/protection"
+    ok=1
+    [ "$(gh api "$api" --jq '.required_pull_request_reviews != null')" = true ] || { echo "main does not require a pull request" >&2; ok=0; }
+    [ "$(gh api "$api" --jq '[.required_status_checks.contexts[]?, .required_status_checks.checks[]?.context] | index("ci-ok") != null')" = true ] || { echo "main does not require the ci-ok check" >&2; ok=0; }
+    [ "$(gh api "$api" --jq '.required_status_checks.strict')" = true ] || { echo "main does not require branches to be up to date" >&2; ok=0; }
+    [ "$(gh api "$api" --jq '.allow_force_pushes.enabled')" = false ] || { echo "main allows force pushes" >&2; ok=0; }
+    if [ "$ok" = 1 ]; then echo "main is protected as required."; else exit 1; fi
+
+# The word list of the images: one image, or all of them.
+_versions version:
+    #!/usr/bin/env bash
+    case "{{ version }}" in
+        all) echo "245 255 latest" ;;
+        245|255|latest) echo "{{ version }}" ;;
+        *) echo "unknown image '{{ version }}': use 245, 255, latest or all" >&2; exit 1 ;;
+    esac
+
+# On the host: build one image and run `just ARGS` in a container of it. The source is mounted at /src (ro, or rw for recipes that change files); target and cargo home are named volumes per image, so builds against different glibc versions never mix. /run is a tmpfs, as on a real system.
+_docker version mode *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    just image "{{ version }}"
+    docker run --rm --tmpfs /run \
+        --volume "{{ justfile_directory() }}":/src:"{{ mode }}" \
+        --volume "async-journal-target-{{ version }}":/target \
+        --volume "async-journal-cargo-{{ version }}":/cargo \
+        --env CARGO_TARGET_DIR=/target --env CARGO_HOME=/cargo \
+        "async-journal:{{ version }}" just {{ args }}
+
+# Inside a container: PLAN.md section 3.2. Start journald, check the standards, run every test.
+_ci:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    just _start-journald
+    export ASYNC_JOURNAL_SYSTEMD_VERSION="$(pkg-config --modversion libsystemd)"
+    export RUSTFLAGS="-D warnings" RUSTDOCFLAGS="-D warnings"
+    just _check
+    cargo test --locked --all-targets -- --include-ignored
+    cargo test --locked --doc
+
+# Inside a container: CONTRIBUTING.md sections 1 to 4, and the #[ignore] rule of section 5 (PLAN.md section 3.7).
+_check:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export RUSTFLAGS="-D warnings" RUSTDOCFLAGS="-D warnings"
+    echo "== 1 formatting"
+    cargo fmt --all --check
+    if compgen -G "tests/ui/*.rs" > /dev/null; then rustfmt --edition 2021 --check tests/ui/*.rs; fi
+    echo "== 2 no warnings (library, tests, examples, documentation)"
+    cargo build --locked --all-targets
+    cargo test --locked --no-run --all-targets
+    cargo doc --locked --no-deps
+    echo "== 3 clippy"
+    cargo clippy --locked --all-targets -- -D warnings
+    echo "== 4 to 12 the repository rules (tests/standards.rs)"
+    cargo test --locked --test standards
+
+# Inside a container: the tests that need the test container, N times in a row.
+_repeat n:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    just _start-journald
+    export ASYNC_JOURNAL_SYSTEMD_VERSION="$(pkg-config --modversion libsystemd)"
+    export RUSTFLAGS="-D warnings"
+    cargo test --locked --all-targets --no-run
+    for i in $(seq {{ n }}); do
+        echo "== run $i of {{ n }}"
+        cargo test --locked --all-targets -- --ignored
+    done
+
+# Inside a container: resolve Cargo.lock for Rust 1.74 (the resolver prefers versions that support rust-version).
+_lock:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    rm -f Cargo.lock
+    CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=fallback cargo generate-lockfile
+    chown --reference=. Cargo.lock
+    grep -q '^version = 3$' Cargo.lock || { echo "Cargo.lock is not format version 3, which Cargo 1.74 needs" >&2; exit 1; }
+    echo "Cargo.lock regenerated"
+
+# Inside a container: the minimum supported Rust version.
+_msrv:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export RUSTFLAGS="-D warnings" CARGO_TARGET_DIR=/target/msrv
+    cargo +{{ msrv_toolchain }} --version
+    cargo +{{ msrv_toolchain }} check --locked --all-targets
+
+# Inside a container: format everything.
+_fmt:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cargo fmt --all
+    if compgen -G "tests/ui/*.rs" > /dev/null; then rustfmt --edition 2021 tests/ui/*.rs; fi
+
+# Inside a container: the corruption fuzz test with N cases.
+_fuzz cases:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    just _start-journald
+    export ASYNC_JOURNAL_SYSTEMD_VERSION="$(pkg-config --modversion libsystemd)"
+    export RUSTFLAGS="-D warnings"
+    ASYNC_JOURNAL_FUZZ_CASES={{ cases }} cargo test --locked --test corrupt -- --include-ignored fuzz
+
+# Inside a container: tests/fd_trace.rs.
+_fd-trace:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    just _start-journald
+    export ASYNC_JOURNAL_SYSTEMD_VERSION="$(pkg-config --modversion libsystemd)"
+    export RUSTFLAGS="-D warnings"
+    cargo test --locked --test fd_trace -- --include-ignored
+
+# Inside a container: the test binaries under Valgrind (PLAN.md section 3.8).
+_valgrind cases:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    tests=""
+    for t in read filter seek follow fd_leak corrupt; do
+        if [ -f "tests/$t.rs" ]; then tests="$tests --test $t"; fi
+    done
+    if [ -z "$tests" ]; then
+        echo "no test files for Valgrind yet (tests/read.rs and the others come with phase 2)" >&2
+        exit 1
+    fi
+    just _start-journald
+    export ASYNC_JOURNAL_SYSTEMD_VERSION="$(pkg-config --modversion libsystemd)"
+    export RUSTFLAGS="-D warnings"
+    host=$(rustc -vV | sed -n 's/^host: //p')
+    runner="CARGO_TARGET_$(echo "$host" | tr 'a-z-' 'A-Z_')_RUNNER"
+    export "$runner=valgrind --error-exitcode=1 --leak-check=full --errors-for-leak-kinds=definite --track-fds=yes --trace-children=yes"
+    # shellcheck disable=SC2086
+    ASYNC_JOURNAL_FUZZ_CASES={{ cases }} cargo test --locked $tests -- --include-ignored
+
+# Inside a container: the fixture and corruption tests under AddressSanitizer.
+_asan:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    tests=""
+    for t in read filter seek errors corrupt; do
+        if [ -f "tests/$t.rs" ]; then tests="$tests --test $t"; fi
+    done
+    if [ -z "$tests" ]; then
+        echo "no test files for AddressSanitizer yet (tests/read.rs and the others come with phase 2)" >&2
+        exit 1
+    fi
+    just _start-journald
+    export ASYNC_JOURNAL_SYSTEMD_VERSION="$(pkg-config --modversion libsystemd)"
+    host=$(rustc -vV | sed -n 's/^host: //p')
+    export CARGO_TARGET_DIR=/target/asan
+    # --target keeps build scripts and procedural macros free of the sanitizer.
+    # shellcheck disable=SC2086
+    RUSTFLAGS="-D warnings -Zsanitizer=address" cargo +{{ nightly_toolchain }} test --locked --target "$host" $tests -- --include-ignored
+
+# Inside a container: the newest compatible dependencies, in a writable copy of the source.
+_test-latest-deps:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    work=$(mktemp -d)
+    cp -a /src/. "$work"
+    cd "$work"
+    rm -f Cargo.lock
+    cargo generate-lockfile
+    just _start-journald
+    export ASYNC_JOURNAL_SYSTEMD_VERSION="$(pkg-config --modversion libsystemd)"
+    export RUSTFLAGS="-D warnings" RUSTDOCFLAGS="-D warnings"
+    cargo test --all-targets -- --include-ignored
+    cargo test --doc
+
 # After reviewing a change in libsystemd's behaviour, record it with `just verify-update`.
 # Run the libsystemd checks on every image (or one) and fail if results differ from verification/results/.
 verify version="all":

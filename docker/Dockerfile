@@ -14,6 +14,12 @@ RUN apt-get update \
     && export "CC_$(uname -m)_unknown_linux_musl=musl-gcc" \
     && cargo install --locked just@1.59.0 --target "$(uname -m)-unknown-linux-musl" --root /opt/just
 
+# The Rust toolchain pinned in rust-toolchain.toml (the same version as this image's tag),
+# copied from the official image: its binaries run on every base image below, and the
+# digest pins them. Keep this tag equal to `channel` in rust-toolchain.toml; the
+# standards test (tests/standards.rs) checks that.
+FROM rust:1.100.1-slim-bookworm@sha256:e7e97f5b70b6b2ddad4aa07a235d2cf56863618ea254483aebf9e93fbac6f3bc AS toolchain
+
 FROM ${BASE}
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update \
@@ -22,6 +28,21 @@ RUN apt-get update \
         systemd systemd-journal-remote util-linux valgrind strace \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=just /opt/just/bin/just /usr/local/bin/just
+
+# Rust through rustup. RUSTUP_HOME holds the toolchains, and the rustup proxies (cargo,
+# rustc, ...) are in /usr/local/cargo/bin. The test runs set CARGO_HOME to a volume
+# (/cargo), which holds only the crate registry, so the proxies stay on PATH.
+#   - the pinned toolchain, with rustfmt and clippy (rust-toolchain.toml);
+#   - 1.74.1, the minimum supported version, for `just msrv`;
+#   - a pinned nightly, for `just asan` (AddressSanitizer needs -Zsanitizer).
+COPY --from=toolchain /usr/local/rustup /usr/local/rustup
+COPY --from=toolchain /usr/local/cargo/bin /usr/local/cargo/bin
+ENV RUSTUP_HOME=/usr/local/rustup \
+    CARGO_HOME=/usr/local/cargo \
+    PATH=/usr/local/cargo/bin:$PATH
+RUN rustup component add rustfmt clippy --toolchain 1.100.1 \
+    && rustup toolchain install 1.74.1 --profile minimal \
+    && rustup toolchain install nightly-2026-12-07 --profile minimal
 
 # journald without rate limiting (every test process shares one rate-limit key
 # without systemd as PID 1), with persistent storage, for the default namespace
