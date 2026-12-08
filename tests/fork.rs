@@ -16,7 +16,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use async_journal::{Error, Journal, SeekTo};
-use common::{message_of, run_child, standard_dir, standard_where, with_timeout, FIRST_USEC};
+use common::{message_of, run_child, standard_dir, standard_where, FIRST_USEC};
 use futures::{Stream, StreamExt};
 
 fn echild(call: &'static str) -> Error {
@@ -108,9 +108,8 @@ fn child_process_forks_and_uses_the_journals_in_the_grandchild() {
     let mut seek = seek;
     seek.seek(SeekTo::Head).unwrap();
     for journal in [seek, entries] {
-        let read = futures::executor::block_on(with_timeout(
-            journal.entries(message_of).collect::<Vec<_>>(),
-        ));
+        // An `entries()` stream over a folder of files never waits, so it needs no timeout.
+        let read = futures::executor::block_on(journal.entries(message_of).collect::<Vec<_>>());
         let read: Vec<String> = read.into_iter().map(Result::unwrap).collect();
         assert_eq!(read, standard_where("fork", 3, |_| true));
     }

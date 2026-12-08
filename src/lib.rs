@@ -6,13 +6,14 @@
 //! A [`Journal`] is opened with [`Journal::open_system`] (the live journal) or
 //! [`Journal::open_directory`] (a directory of backup journal files), filtered with
 //! [`Filter`], positioned with [`SeekTo`], and turned into a `futures::Stream` with
-//! [`Journal::entries`]. The stream hands a borrowed [`EntryRef`] to a closure you give it,
-//! and the closure returns an owned value of your own type. The library makes no copies of
-//! journal data; copying is up to the closure.
+//! [`Journal::entries`] (reads to the current end of the data and ends) or
+//! [`Journal::follow`] (keeps waiting for new entries, through rotations). The stream hands a
+//! borrowed [`EntryRef`] to a closure you give it, and the closure returns an owned value of
+//! your own type. The library makes no copies of journal data; copying is up to the closure.
 //!
 //! # Example
 //!
-//! Read the warnings and errors of two services, from a point in time onwards, as a stream
+//! Follow the warnings and errors of two services, from a point in time onwards, as a stream
 //! of owned values:
 //!
 //! ```no_run
@@ -39,7 +40,7 @@
 //!     )?;
 //!     journal.seek(SeekTo::Realtime(1_765_000_000_000_000))?;
 //!
-//!     let mut lines = journal.entries(|entry| {
+//!     let mut lines = journal.follow(|entry| {
 //!         let realtime_usec = entry.realtime_usec()?;
 //!         let priority = entry
 //!             .field(FieldName::PRIORITY)?
@@ -72,6 +73,15 @@
 //! [`Journal::entries`] needs no async runtime: its stream can be polled by any executor.
 //! It does take part in Tokio's cooperative scheduling when it runs inside a Tokio task, so
 //! reading a large backlog does not starve other tasks.
+//!
+//! [`Journal::follow`] needs a Tokio runtime with the **IO and time drivers enabled**
+//! (`#[tokio::main]` and `enable_all()` do that; with the builder, `enable_io()` and
+//! `enable_time()`), because it waits for new entries on a file descriptor that it registers
+//! with Tokio's reactor. Polled with no Tokio runtime at all, it yields
+//! `Err(`[`Error::InvalidArgument`]`)` when it first has to wait, instead of panicking; a
+//! runtime built without the drivers cannot be detected, and panics inside Tokio. The stream
+//! holds one more file descriptor than `entries()` does once it has had to wait (see
+//! [`Journal::follow`]).
 //!
 //! # Large values
 //!

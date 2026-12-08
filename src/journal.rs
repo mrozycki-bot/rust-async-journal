@@ -90,8 +90,9 @@ enum MonotonicTarget {
 /// An open journal: the live system journal, or a directory of backup journal files.
 ///
 /// [`entries`](Journal::entries) turns it into a stream that ends at the current end of the
-/// journal's data. A `Journal` is `Send` but not `Sync`: libsystemd allows a handle to be
-/// used from any thread, one thread at a time.
+/// journal's data, and [`follow`](Journal::follow) into one that waits for more. A `Journal`
+/// is `Send` but not `Sync`: libsystemd allows a handle to be used from any thread, one
+/// thread at a time.
 ///
 /// # Access to the journal
 ///
@@ -108,7 +109,8 @@ enum MonotonicTarget {
 /// Each `Journal` owns one inotify instance (libsystemd's `sd_journal_get_fd` is called
 /// when it is opened), also when only `entries()` is used. Linux limits inotify instances
 /// per user (`fs.inotify.max_user_instances`, often 128). If the limit is reached,
-/// the `open_*` functions return the error.
+/// the `open_*` functions return the error. A [`follow`](Journal::follow) stream holds one
+/// more file descriptor, a duplicate of that one, once it has had to wait.
 ///
 /// # Damaged files
 ///

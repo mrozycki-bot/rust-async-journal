@@ -257,19 +257,28 @@ pub(crate) fn wait_for(timeout_usec: Option<u64>, now_usec: u64) -> Option<Durat
 /// finite deadline is reported, so that `Follow` is `Unpin` (PLAN.md A7).
 #[derive(Default)]
 struct Timer {
-    sleep: Option<Pin<Box<Sleep>>>,
+    /// The deadline (`CLOCK_MONOTONIC` microseconds) the sleep was made for, and the sleep.
+    /// The deadline is absolute, so a poll that finds the same deadline again must not
+    /// start the wait over.
+    sleep: Option<(u64, Pin<Box<Sleep>>)>,
 }
 
 impl Timer {
-    /// Waits for `wait` from now. `None` means there is nothing to wait for, so no timer
-    /// is kept. Returns `Ready` once the time has passed; until then the task is woken when
-    /// it does.
+    /// Waits for `deadline_usec`, given the time `now_usec` (both `CLOCK_MONOTONIC`
+    /// microseconds). `None` means there is nothing to wait for, so no timer is kept.
+    /// Returns `Ready` once the time has passed; until then the task is woken when it does.
     ///
     /// Without a Tokio runtime this is an `InvalidArgument` error instead of a panic (a
     /// runtime without the time driver cannot be detected; `follow()` documents that). A
     /// time too far away to be an `Instant` is treated as no deadline.
-    fn poll(&mut self, cx: &mut Context<'_>, wait: Option<Duration>) -> Result<Poll<()>> {
-        let Some(wait) = wait else {
+    fn poll(
+        &mut self,
+        cx: &mut Context<'_>,
+        deadline_usec: Option<u64>,
+        now_usec: u64,
+    ) -> Result<Poll<()>> {
+        let (Some(deadline), Some(wait)) = (deadline_usec, wait_for(deadline_usec, now_usec))
+        else {
             self.sleep = None;
             return Ok(Poll::Pending);
         };
@@ -279,16 +288,22 @@ impl Timer {
                 "follow() needs a Tokio runtime with the time driver enabled",
             ));
         }
+        if let Some((made_for, sleep)) = &mut self.sleep {
+            if *made_for == deadline {
+                return Ok(sleep.as_mut().poll(cx));
+            }
+        }
         let Some(target) = Instant::now().checked_add(wait) else {
             self.sleep = None;
             return Ok(Poll::Pending);
         };
-        let sleep = match &mut self.sleep {
-            Some(sleep) => {
-                sleep.as_mut().reset(target);
-                sleep
+        let (_, sleep) = match &mut self.sleep {
+            Some(made) => {
+                made.0 = deadline;
+                made.1.as_mut().reset(target);
+                made
             }
-            empty => empty.insert(Box::pin(tokio::time::sleep_until(target))),
+            empty => empty.insert((deadline, Box::pin(tokio::time::sleep_until(target)))),
         };
         Ok(sleep.as_mut().poll(cx))
     }
@@ -366,11 +381,11 @@ impl<F> Follow<F> {
         }
         // The fd is not ready. libsystemd may still want `process` at a deadline.
         let timeout = raw.timeout_usec()?;
-        let wait = match timeout {
-            Some(_) => wait_for(timeout, sys::monotonic_now_usec()?),
-            None => None,
+        let now = match timeout {
+            Some(_) => sys::monotonic_now_usec()?,
+            None => 0,
         };
-        match self.timer.poll(cx, wait)? {
+        match self.timer.poll(cx, timeout, now)? {
             Poll::Ready(()) => {
                 raw.process()?;
                 Ok(Waited::TimerFired)
@@ -642,9 +657,14 @@ mod tests {
             .unwrap()
     }
 
-    /// Polls `timer` as a future that is ready when the time has passed.
-    async fn timer_passes(timer: &mut Timer, wait: Option<Duration>) -> Result<()> {
-        std::future::poll_fn(|cx| match timer.poll(cx, wait) {
+    fn now_usec() -> u64 {
+        sys::monotonic_now_usec().unwrap()
+    }
+
+    /// Polls `timer` as a future that is ready when the time has passed, reading the clock
+    /// at every poll, as `Follow` does. `deadline` is an absolute `CLOCK_MONOTONIC` time.
+    async fn timer_passes(timer: &mut Timer, deadline: Option<u64>) -> Result<()> {
+        std::future::poll_fn(|cx| match timer.poll(cx, deadline, now_usec()) {
             Ok(Poll::Pending) => Poll::Pending,
             Ok(Poll::Ready(())) => Poll::Ready(Ok(())),
             Err(error) => Poll::Ready(Err(error)),
@@ -652,16 +672,25 @@ mod tests {
         .await
     }
 
+    /// Whether the timer stays pending for 30 ms.
+    async fn timer_stays_pending(timer: &mut Timer, deadline: Option<u64>) -> bool {
+        tokio::time::timeout(Duration::from_millis(30), timer_passes(timer, deadline))
+            .await
+            .is_err()
+    }
+
+    async fn timer_fires_within_ten_seconds(timer: &mut Timer, deadline: Option<u64>) {
+        let fired = tokio::time::timeout(Duration::from_secs(10), timer_passes(timer, deadline));
+        assert_eq!(fired.await, Ok(Ok(())));
+    }
+
     #[test]
     fn the_timer_fires_for_a_deadline_in_the_past() {
         runtime().block_on(async {
             let mut timer = Timer::default();
-            let fired = tokio::time::timeout(
-                Duration::from_secs(10),
-                timer_passes(&mut timer, Some(Duration::ZERO)),
-            )
-            .await;
-            assert_eq!(fired, Ok(Ok(())));
+            timer_fires_within_ten_seconds(&mut timer, Some(now_usec())).await;
+            let mut timer = Timer::default();
+            timer_fires_within_ten_seconds(&mut timer, Some(1)).await;
         });
     }
 
@@ -670,14 +699,11 @@ mod tests {
         runtime().block_on(async {
             let mut timer = Timer::default();
             let start = std::time::Instant::now();
-            let fired = tokio::time::timeout(
-                Duration::from_secs(10),
-                timer_passes(&mut timer, Some(Duration::from_millis(60))),
-            )
-            .await;
-            assert_eq!(fired, Ok(Ok(())));
+            let deadline = now_usec() + 60_000;
+            timer_fires_within_ten_seconds(&mut timer, Some(deadline)).await;
             // Timers never fire early.
-            assert!(start.elapsed() >= Duration::from_millis(55));
+            assert!(start.elapsed() >= Duration::from_millis(59));
+            assert!(now_usec() >= deadline);
         });
     }
 
@@ -685,21 +711,35 @@ mod tests {
     fn the_timer_is_reset_by_a_new_deadline() {
         runtime().block_on(async {
             let mut timer = Timer::default();
-            // A first deadline an hour away: pending. The second poll gives a deadline that
+            // A first deadline an hour away: pending. The next poll gives a deadline that
             // has passed, and the same timer fires.
-            let waiting = tokio::time::timeout(
-                Duration::from_millis(30),
-                timer_passes(&mut timer, Some(Duration::from_secs(3600))),
-            )
-            .await;
-            assert!(waiting.is_err());
+            assert!(timer_stays_pending(&mut timer, Some(now_usec() + 3_600 * SECOND)).await);
             assert!(timer.sleep.is_some());
-            let fired = tokio::time::timeout(
-                Duration::from_secs(10),
-                timer_passes(&mut timer, Some(Duration::ZERO)),
-            )
-            .await;
-            assert_eq!(fired, Ok(Ok(())));
+            timer_fires_within_ten_seconds(&mut timer, Some(now_usec())).await;
+        });
+    }
+
+    #[test]
+    fn the_timer_keeps_its_sleep_while_the_deadline_stays_the_same() {
+        runtime().block_on(async {
+            let mut timer = Timer::default();
+            let deadline = now_usec() + 3_600 * SECOND;
+            let address = |timer: &Timer| {
+                timer
+                    .sleep
+                    .as_ref()
+                    .map(|(deadline, sleep)| (*deadline, sleep.as_ref().get_ref() as *const Sleep))
+            };
+            assert!(timer_stays_pending(&mut timer, Some(deadline)).await);
+            let first = address(&timer);
+            assert!(first.is_some());
+            assert!(timer_stays_pending(&mut timer, Some(deadline)).await);
+            assert_eq!(address(&timer), first, "the wait was started over");
+            // A different deadline changes the deadline that is kept, on the same sleep.
+            assert!(timer_stays_pending(&mut timer, Some(deadline + SECOND)).await);
+            let (kept, sleep) = address(&timer).unwrap();
+            assert_eq!(kept, deadline + SECOND);
+            assert_eq!(Some(sleep), first.map(|(_, sleep)| sleep));
         });
     }
 
@@ -707,40 +747,20 @@ mod tests {
     fn no_deadline_means_no_timer_and_a_pending_poll() {
         runtime().block_on(async {
             let mut timer = Timer::default();
-            let waiting = tokio::time::timeout(
-                Duration::from_millis(30),
-                timer_passes(&mut timer, Some(Duration::from_secs(3600))),
-            )
-            .await;
-            assert!(waiting.is_err());
+            assert!(timer_stays_pending(&mut timer, Some(now_usec() + 3_600 * SECOND)).await);
             assert!(timer.sleep.is_some());
             // The deadline went away (libsystemd reports none): the timer is dropped.
-            let waiting =
-                tokio::time::timeout(Duration::from_millis(30), timer_passes(&mut timer, None))
-                    .await;
-            assert!(waiting.is_err());
+            assert!(timer_stays_pending(&mut timer, None).await);
             assert!(timer.sleep.is_none());
         });
     }
 
     #[test]
-    fn a_deadline_too_far_away_for_an_instant_is_not_a_timer() {
+    fn a_deadline_very_far_away_is_a_timer_that_does_not_panic() {
         runtime().block_on(async {
             let mut timer = Timer::default();
-            let waiting = tokio::time::timeout(
-                Duration::from_millis(30),
-                timer_passes(&mut timer, Some(Duration::MAX)),
-            )
-            .await;
-            assert!(waiting.is_err());
-            assert!(timer.sleep.is_none());
-            // A very far one that does fit in an `Instant` is a timer that does not panic.
-            let waiting = tokio::time::timeout(
-                Duration::from_millis(30),
-                timer_passes(&mut timer, Some(Duration::from_micros(u64::MAX - 1))),
-            )
-            .await;
-            assert!(waiting.is_err());
+            assert!(timer_stays_pending(&mut timer, Some(u64::MAX - 1)).await);
+            assert!(timer.sleep.is_some());
         });
     }
 
@@ -750,7 +770,7 @@ mod tests {
         let mut cx = Context::from_waker(&waker);
         let mut timer = Timer::default();
         let error = timer
-            .poll(&mut cx, Some(Duration::from_secs(1)))
+            .poll(&mut cx, Some(now_usec() + SECOND), now_usec())
             .unwrap_err();
         assert!(
             matches!(
@@ -763,6 +783,6 @@ mod tests {
             "{error}"
         );
         // With nothing to wait for it needs no runtime.
-        assert_eq!(timer.poll(&mut cx, None), Ok(Poll::Pending));
+        assert_eq!(timer.poll(&mut cx, None, now_usec()), Ok(Poll::Pending));
     }
 }
