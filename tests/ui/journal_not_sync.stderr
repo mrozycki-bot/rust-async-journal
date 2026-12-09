@@ -1,0 +1,30 @@
+error[E0277]: `NonNull<async_journal::sys::ffi::SdJournal>` cannot be shared between threads safely
+ --> tests/ui/journal_not_sync.rs:7:21
+  |
+7 |           scope.spawn(|| {
+  |  _______________-----_^
+  | |               |
+  | |               required by a bound introduced by this call
+8 | |             let _ = &journal;
+9 | |         });
+  | |_________^ `NonNull<async_journal::sys::ffi::SdJournal>` cannot be shared between threads safely
+  |
+  = help: within `Journal`, the trait `Sync` is not implemented for `NonNull<async_journal::sys::ffi::SdJournal>`
+note: required because it appears within the type `async_journal::sys::RawJournal`
+ --> src/sys/mod.rs
+  |
+  | pub struct RawJournal {
+  |            ^^^^^^^^^^
+note: required because it appears within the type `Journal`
+ --> src/journal.rs
+  |
+  | pub struct Journal {
+  |            ^^^^^^^
+  = note: required for `&Journal` to implement `Send`
+note: required because `journal` is used within this closure
+ --> tests/ui/journal_not_sync.rs:8:22
+  |
+8 |             let _ = &journal;
+  |                      ^^^^^^^
+note: required by a bound in `Scope::<'scope, 'env>::spawn`
+ --> /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/std$DIR/thread/scoped.rs

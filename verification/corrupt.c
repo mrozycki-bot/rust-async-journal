@@ -11,10 +11,12 @@
 #include <stdint.h>
 
 int main(int argc, char **argv) {
+    if (argc < 4 || (!strcmp(argv[3], "data") && argc < 5)) { printf("usage: corrupt FILE REALTIME_USEC MODE [PAYLOAD]\n"); return 1; }
     FILE *f = fopen(argv[1], "r+b");
+    if (!f) { perror("open"); return 1; }
     fseek(f, 0, SEEK_END); long n = ftell(f); rewind(f);
     unsigned char *buf = malloc(n);
-    fread(buf, 1, n, f);
+    if (!buf || fread(buf, 1, n, f) != (size_t)n) { perror("read"); return 1; }
     const char *mode = argv[3];
     long hit = -1, hits = 0;
     if (!strcmp(mode, "data")) {
@@ -44,6 +46,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "size")) { uint64_t one = 1; memcpy(buf + hit + 8, &one, 8); }
     else buf[hit] = 0x7f;
     printf("damaged object at offset %ld (mode %s)\n", hit, mode);
-    rewind(f); fwrite(buf, 1, n, f); fclose(f);
+    rewind(f);
+    if (fwrite(buf, 1, n, f) != (size_t)n || fclose(f) != 0) { perror("write"); return 1; }
     return 0;
 }

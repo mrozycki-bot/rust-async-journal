@@ -1,0 +1,10 @@
+error[E0499]: cannot borrow `*entry` as mutable more than once at a time
+  --> tests/ui/field_ref_kept_across_field.rs:9:24
+   |
+ 8 |         let message = entry.field(FieldName::MESSAGE)?;
+   |                       ----- first mutable borrow occurs here
+ 9 |         let priority = entry.field(FieldName::PRIORITY)?;
+   |                        ^^^^^ second mutable borrow occurs here
+10 |         Ok((
+11 |             message.map(|f| f.value().len()),
+   |             ------- first borrow later used here

@@ -1,0 +1,15 @@
+error[E0382]: borrow of moved value: `journal`
+ --> tests/ui/journal_used_after_entries.rs:7:5
+  |
+5 |     let mut journal = Journal::open_directory("/does/not/matter").unwrap();
+  |         ----------- move occurs because `journal` has type `Journal`, which does not implement the `Copy` trait
+6 |     let _stream = journal.entries(|_| Ok(()));
+  |                           ------------------- `journal` moved due to this method call
+7 |     journal.seek(SeekTo::Head).unwrap();
+  |     ^^^^^^^ value borrowed here after move
+  |
+note: `async_journal::Journal::entries` takes ownership of the receiver `self`, which moves `journal`
+ --> src/journal.rs
+  |
+  |     pub fn entries<T, F>(self, f: F) -> Entries<F>
+  |                          ^^^^

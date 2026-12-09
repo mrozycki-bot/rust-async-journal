@@ -1,0 +1,44 @@
+[package]
+name = "async-journal"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.74"
+description = "Async Rust library for reading the systemd journal through libsystemd"
+# PLACEHOLDER: the license is not decided yet; the project owner chooses it. No license file exists.
+license = "MIT OR Apache-2.0"
+keywords = ["systemd", "journal", "journald", "async", "tokio"]
+categories = ["asynchronous", "os::linux-apis"]
+# Only what a user of the crate needs. The tests, the libsystemd checks, the Docker images and
+# the CI files stay in the repository; the standards test reads them, so a package that held
+# only part of them could not run it.
+include = ["/src", "/examples", "/Cargo.toml", "/Cargo.lock", "/DESIGN.md"]
+
+[dependencies]
+tokio = { version = "1.53.3", default-features = false, features = ["rt", "net", "time"] }
+futures-core = "0.3"
+libc = "0.2"
+
+[dev-dependencies]
+tokio = { version = "1.53.3", default-features = false, features = ["rt", "net", "time", "macros", "rt-multi-thread"] }
+futures = "0.3"
+tempfile = "3"
+trybuild = "1"
+static_assertions = "1"
+fastrand = "2"
+
+# The lint configuration (CONTRIBUTING.md section 3). It applies to every target:
+# library, tests and examples. Changing it needs the project owner's permission, and
+# tests/standards.rs checks that it is exactly this.
+[lints.rust]
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+unreachable = "deny"
+todo = "deny"
+unimplemented = "deny"

@@ -1,0 +1,17 @@
+error: lifetime may not live long enough
+ --> tests/ui/return_field_ref.rs:6:43
+  |
+6 |     let _stream = journal.entries(|entry| entry.field(FieldName::MESSAGE));
+  |                                    ------ ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ returning this value requires that `'1` must outlive `'2`
+  |                                    |    |
+  |                                    |    return type of closure is Result<Option<FieldRef<'2>>, async_journal::Error>
+  |                                    has type `&'1 mut EntryRef<'_>`
+
+error: lifetime may not live long enough
+ --> tests/ui/return_field_ref.rs:6:43
+  |
+6 |     let _stream = journal.entries(|entry| entry.field(FieldName::MESSAGE));
+  |                                    ------ ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ returning this value requires that `'3` must outlive `'2`
+  |                                    |    |
+  |                                    |    return type of closure is Result<Option<FieldRef<'2>>, async_journal::Error>
+  |                                    has type `&mut EntryRef<'3>`

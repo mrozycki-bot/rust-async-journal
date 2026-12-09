@@ -1,0 +1,406 @@
+systemd 245, Ubuntu 20.04.6 LTS, <arch>
+== 6.1 Namespace subfolders
+-- parent folder:
+entry t=1000000000000000 MESSAGE=default-0
+entry t=1000000001000000 MESSAGE=default-1
+entry t=1000000002000000 MESSAGE=default-2
+next -> 0 (end)
+-- namespace folder:
+entry t=1000000000500000 MESSAGE=ns1-0
+entry t=1000000001500000 MESSAGE=ns1-1
+entry t=1000000002500000 MESSAGE=ns1-2
+next -> 0 (end)
+== 6.2 Filter before/after seek
+head      seek, then filter: e-1 e-3 e-5 e-7 e-9
+head      filter, then seek: e-1 e-3 e-5 e-7 e-9
+tail      seek, then filter: e-9
+tail      filter, then seek: e-9
+realtime  seek, then filter: e-3 e-5 e-7 e-9
+realtime  filter, then seek: e-3 e-5 e-7 e-9
+monotonic seek, then filter: e-3 e-5 e-7 e-9
+monotonic filter, then seek: e-3 e-5 e-7 e-9
+cursor    seek, then filter: e-3 e-5 e-7 e-9
+cursor    filter, then seek: e-3 e-5 e-7 e-9
+== 6.3 Tail: seek_tail + previous + next
+-- no filter:        previous -> 1, at MESSAGE=e-9; next -> 0
+-- filter a.service: previous -> 1, at MESSAGE=e-8; next -> 0
+== 6.4 and V8: corrupted entry 5
+damaged object at offset 3736256 (mode type)
+-- no filter:
+entry t=1000000000000000 MESSAGE=e-0
+entry t=1000000001000000 MESSAGE=e-1
+entry t=1000000002000000 MESSAGE=e-2
+entry t=1000000003000000 MESSAGE=e-3
+entry t=1000000004000000 MESSAGE=e-4
+entry t=1000000006000000 MESSAGE=e-6
+entry t=1000000007000000 MESSAGE=e-7
+entry t=1000000008000000 MESSAGE=e-8
+entry t=1000000009000000 MESSAGE=e-9
+next -> 0 (end)
+-- filter b.service:
+entry t=1000000001000000 MESSAGE=e-1
+entry t=1000000003000000 MESSAGE=e-3
+next -> 0 (end)
+-- every read call (V8):
+entry rt=1000000000000000: realtime 0, monotonic 0, cursor 0, get_data(MESSAGE) 0, get_data(PRIORITY) 0, value 0, enumerate_data: 4 fields then end
+entry rt=1000000001000000: realtime 0, monotonic 0, cursor 0, get_data(MESSAGE) 0, get_data(PRIORITY) 0, value 1, enumerate_data: 4 fields then end
+entry rt=1000000002000000: realtime 0, monotonic 0, cursor 0, get_data(MESSAGE) 0, get_data(PRIORITY) 0, value 2, enumerate_data: 4 fields then end
+entry rt=1000000003000000: realtime 0, monotonic 0, cursor 0, get_data(MESSAGE) 0, get_data(PRIORITY) 0, value 3, enumerate_data: 4 fields then end
+entry rt=1000000004000000: realtime 0, monotonic 0, cursor 0, get_data(MESSAGE) 0, get_data(PRIORITY) 0, value 4, enumerate_data: 4 fields then end
+entry rt=1000000006000000: realtime 0, monotonic 0, cursor 0, get_data(MESSAGE) 0, get_data(PRIORITY) 0, value 6, enumerate_data: 4 fields then end
+entry rt=1000000007000000: realtime 0, monotonic 0, cursor 0, get_data(MESSAGE) 0, get_data(PRIORITY) 0, value 7, enumerate_data: 4 fields then end
+entry rt=1000000008000000: realtime 0, monotonic 0, cursor 0, get_data(MESSAGE) 0, get_data(PRIORITY) 0, value 0, enumerate_data: 4 fields then end
+entry rt=1000000009000000: realtime 0, monotonic 0, cursor 0, get_data(MESSAGE) 0, get_data(PRIORITY) 0, value 1, enumerate_data: 4 fields then end
+next -> 0 (end)
+damaged object at offset 3736256 (mode size)
+-- no filter:
+entry t=1000000000000000 MESSAGE=e-0
+entry t=1000000001000000 MESSAGE=e-1
+entry t=1000000002000000 MESSAGE=e-2
+entry t=1000000003000000 MESSAGE=e-3
+entry t=1000000004000000 MESSAGE=e-4
+entry t=1000000006000000 MESSAGE=e-6
+entry t=1000000007000000 MESSAGE=e-7
+entry t=1000000008000000 MESSAGE=e-8
+entry t=1000000009000000 MESSAGE=e-9
+next -> 0 (end)
+-- filter b.service:
+entry t=1000000001000000 MESSAGE=e-1
+entry t=1000000003000000 MESSAGE=e-3
+next -> 0 (end)
+-- every read call (V8):
+entry rt=1000000000000000: realtime 0, monotonic 0, cursor 0, get_data(MESSAGE) 0, get_data(PRIORITY) 0, value 0, enumerate_data: 4 fields then end
+entry rt=1000000001000000: realtime 0, monotonic 0, cursor 0, get_data(MESSAGE) 0, get_data(PRIORITY) 0, value 1, enumerate_data: 4 fields then end
+entry rt=1000000002000000: realtime 0, monotonic 0, cursor 0, get_data(MESSAGE) 0, get_data(PRIORITY) 0, value 2, enumerate_data: 4 fields then end
+entry rt=1000000003000000: realtime 0, monotonic 0, cursor 0, get_data(MESSAGE) 0, get_data(PRIORITY) 0, value 3, enumerate_data: 4 fields then end
+entry rt=1000000004000000: realtime 0, monotonic 0, cursor 0, get_data(MESSAGE) 0, get_data(PRIORITY) 0, value 4, enumerate_data: 4 fields then end
+entry rt=1000000006000000: realtime 0, monotonic 0, cursor 0, get_data(MESSAGE) 0, get_data(PRIORITY) 0, value 6, enumerate_data: 4 fields then end
+entry rt=1000000007000000: realtime 0, monotonic 0, cursor 0, get_data(MESSAGE) 0, get_data(PRIORITY) 0, value 7, enumerate_data: 4 fields then end
+entry rt=1000000008000000: realtime 0, monotonic 0, cursor 0, get_data(MESSAGE) 0, get_data(PRIORITY) 0, value 0, enumerate_data: 4 fields then end
+entry rt=1000000009000000: realtime 0, monotonic 0, cursor 0, get_data(MESSAGE) 0, get_data(PRIORITY) 0, value 1, enumerate_data: 4 fields then end
+next -> 0 (end)
+damaged object at offset 3736096 (mode data)
+-- no filter:
+entry t=1000000000000000 MESSAGE=e-0
+entry t=1000000001000000 MESSAGE=e-1
+entry t=1000000002000000 MESSAGE=e-2
+entry t=1000000003000000 MESSAGE=e-3
+entry t=1000000004000000 MESSAGE=e-4
+entry t=1000000005000000 MESSAGE error: Bad message
+entry t=1000000006000000 MESSAGE=e-6
+entry t=1000000007000000 MESSAGE=e-7
+entry t=1000000008000000 MESSAGE=e-8
+entry t=1000000009000000 MESSAGE=e-9
+next -> 0 (end)
+-- filter b.service:
+entry t=1000000001000000 MESSAGE=e-1
+entry t=1000000003000000 MESSAGE=e-3
+entry t=1000000005000000 MESSAGE error: Bad message
+entry t=1000000007000000 MESSAGE=e-7
+entry t=1000000009000000 MESSAGE=e-9
+next -> 0 (end)
+-- every read call (V8):
+entry rt=1000000000000000: realtime 0, monotonic 0, cursor 0, get_data(MESSAGE) 0, get_data(PRIORITY) 0, value 0, enumerate_data: 4 fields then end
+entry rt=1000000001000000: realtime 0, monotonic 0, cursor 0, get_data(MESSAGE) 0, get_data(PRIORITY) 0, value 1, enumerate_data: 4 fields then end
+entry rt=1000000002000000: realtime 0, monotonic 0, cursor 0, get_data(MESSAGE) 0, get_data(PRIORITY) 0, value 2, enumerate_data: 4 fields then end
+entry rt=1000000003000000: realtime 0, monotonic 0, cursor 0, get_data(MESSAGE) 0, get_data(PRIORITY) 0, value 3, enumerate_data: 4 fields then end
+entry rt=1000000004000000: realtime 0, monotonic 0, cursor 0, get_data(MESSAGE) 0, get_data(PRIORITY) 0, value 4, enumerate_data: 4 fields then end
+entry rt=1000000005000000: realtime 0, monotonic 0, cursor 0, get_data(MESSAGE) -EBADMSG, get_data(PRIORITY) -EBADMSG, enumerate_data: 2 fields then -EBADMSG
+entry rt=1000000006000000: realtime 0, monotonic 0, cursor 0, get_data(MESSAGE) 0, get_data(PRIORITY) 0, value 6, enumerate_data: 4 fields then end
+entry rt=1000000007000000: realtime 0, monotonic 0, cursor 0, get_data(MESSAGE) 0, get_data(PRIORITY) 0, value 7, enumerate_data: 4 fields then end
+entry rt=1000000008000000: realtime 0, monotonic 0, cursor 0, get_data(MESSAGE) 0, get_data(PRIORITY) 0, value 0, enumerate_data: 4 fields then end
+entry rt=1000000009000000: realtime 0, monotonic 0, cursor 0, get_data(MESSAGE) 0, get_data(PRIORITY) 0, value 1, enumerate_data: 4 fields then end
+next -> 0 (end)
+== V1 Tail scenarios
+-- 1 entries exist, no filter, a2 order, fallback
+   get_fd -> 3
+   seek_tail -> 0
+   previous -> 1, at old-5
+   before new file, next: (end)
+   fd readable after new file -> 1
+   process -> 2
+   after new file, next: new-0 new-1 new-2 new-3 (end)
+-- 2 entries exist, filter b.service, ORIGINAL order
+   get_fd -> 3
+   seek_tail -> 0
+   previous -> 1, at old-5
+   add_match(_SYSTEMD_UNIT=b.service) -> 0
+   before new file, next: (end)
+   fd readable after new file -> 1
+   process -> 2
+   after new file, next: new-1 new-3 (end)
+-- 3 entries exist, filter b.service, a2 order, fallback
+   get_fd -> 3
+   seek_tail -> 0
+   add_match(_SYSTEMD_UNIT=b.service) -> 0
+   previous -> 1, at old-5
+   before new file, next: (end)
+   fd readable after new file -> 1
+   process -> 2
+   after new file, next: new-1 new-3 (end)
+-- 4 empty folder, no filter, a2 order, NO fallback
+   get_fd -> 3
+   seek_tail -> 0
+   previous -> 0
+   before new file, next: (end)
+   fd readable after new file -> 1
+   process -> 2
+   after new file, next: new-3 (end)
+-- 5 empty folder, no filter, a2 order, fallback
+   get_fd -> 3
+   seek_tail -> 0
+   previous -> 0
+   seek_head (fallback) -> 0
+   before new file, next: (end)
+   fd readable after new file -> 1
+   process -> 2
+   after new file, next: new-0 new-1 new-2 new-3 (end)
+-- 6 filter matching nothing yet (BATCH=new), a2 order, NO fallback
+   get_fd -> 3
+   seek_tail -> 0
+   add_match(BATCH=new) -> 0
+   previous -> 0
+   before new file, next: (end)
+   fd readable after new file -> 1
+   process -> 2
+   after new file, next: new-3 (end)
+-- 7 filter matching nothing yet (BATCH=new), a2 order, fallback
+   get_fd -> 3
+   seek_tail -> 0
+   add_match(BATCH=new) -> 0
+   previous -> 0
+   seek_head (fallback) -> 0
+   before new file, next: (end)
+   fd readable after new file -> 1
+   process -> 2
+   after new file, next: new-0 new-1 new-2 new-3 (end)
+== V2 Field names
+next -> 1 (names)
+empty                  add_match -> -EINVAL  get_data -> -EINVAL
+X                      add_match -> 0        get_data -> 0
+_X                     add_match -> 0        get_data -> 0
+__X                    add_match -> -EINVAL  get_data -> -EINVAL
+x (lowercase)          add_match -> -EINVAL  get_data -> -EINVAL
+Xx (mixed case)        add_match -> -EINVAL  get_data -> -EINVAL
+1X (leading digit)     add_match -> 0        get_data -> -ENOENT
+X1                     add_match -> 0        get_data -> -ENOENT
+A B (space)            add_match -> -EINVAL  get_data -> -EINVAL
+non-ASCII              add_match -> -EINVAL  get_data -> -EINVAL
+A=B                    add_match -> 0        get_data -> -EINVAL
+64 chars (in entry)    add_match -> 0        get_data -> 0
+65 chars               add_match -> 0        get_data -> -ENOENT
+300 chars              add_match -> 0        get_data -> -ENOENT
+== V4 open_directory
+missing path                 open -> -ENOENT
+regular file                 open -> -ENOTDIR
+empty folder                 open -> 0, get_fd -> 3, entries 0, next errors 0
+only a garbage .journal      open -> 0, get_fd -> 3, entries 0, next errors 0
+unreadable, as root          open -> 0, get_fd -> 3, entries 3, next errors 0
+unreadable, as tester        open -> -EACCES
+== V5 journald in the container
+sockets: journal journal.ns1 journal.rot1 journal.rot2 journal.rot3 
+sent 3 entries to /run/systemd/journal/socket, 0 failed
+sent 3 entries to /run/systemd/journal.ns1/socket, 0 failed
+-- default namespace:
+open(-, system) -> 0, matching entries 3, next errors 0
+-- ns1:
+open(ns1, system) -> 0, matching entries 3, next errors 0
+-- rate limit: 20000 entries sent at once
+sent 20000 entries to /run/systemd/journal/socket, 0 failed
+open(-, system) -> 0, matching entries 20000, next errors 0
+-- rotation of every namespace by SIGUSR2
+default  archived files before 0, after 1; after rotation: open(-, system) -> 0, matching entries 2, next errors 0
+ns1      archived files before 0, after 1; after rotation: open(ns1, system) -> 0, matching entries 2, next errors 0
+rot1     archived files before 0, after 1; after rotation: open(rot1, system) -> 0, matching entries 2, next errors 0
+rot2     archived files before 0, after 1; after rotation: open(rot2, system) -> 0, matching entries 2, next errors 0
+rot3     archived files before 0, after 1; after rotation: open(rot3, system) -> 0, matching entries 2, next errors 0
+-- ownership after systemd-tmpfiles:
+/var/log/journal root:systemd-journal 2755
+/var/log/journal/<id> root:systemd-journal 2755
+/var/log/journal/<id>/system.journal root:systemd-journal 640
+(getfacl not installed)
+-- valgrind:
+clean program: exit 0
+fd left open: exit 0
+==<pid>== FILE DESCRIPTORS: 4 open at exit.
+==<pid>== Open file descriptor 3: /dev/null
+-- strace:
+strace exit 0
+== V3 Namespace names
+NULL (default)                     open -> 0, entries 1, next errors 0
+"ns1"                              open -> 0, entries 1, next errors 0
+"ns1" + INCLUDE_DEFAULT            open -> 0, entries 2, next errors 0
+NULL + ALL_NAMESPACES              open -> 0, entries 2, next errors 0
+"" (empty)                         open -> 0, entries 0, next errors 0
+"doesnotexist"                     open -> 0, entries 0, next errors 0
+".."                               open -> 0, entries 0, next errors 0
+"a/b"                              open -> 0, entries 0, next errors 0
+300 chars                          open -> 0, entries 0, next errors 0
+== V6 Permissions
+sent 2 entries to /run/systemd/journal/socket, 0 failed
+sent 2 entries to /run/systemd/journal/socket, 0 failed
+-- journal files: system.journal system@<archive>.journal user-1000.journal 
+--clear-groups           system TEST_ID=v6root    open(-, system) -> 0, matching entries 0, next errors 0
+--clear-groups           system TEST_ID=v6tester  open(-, system) -> 0, matching entries 0, next errors 0
+--clear-groups           local  TEST_ID=v6root    open(-, local) -> 0, matching entries 0, next errors 0
+--clear-groups           local  TEST_ID=v6tester  open(-, local) -> 0, matching entries 2, next errors 0
+--clear-groups           user   TEST_ID=v6root    open(-, user) -> 0, matching entries 0, next errors 0
+--clear-groups           user   TEST_ID=v6tester  open(-, user) -> 0, matching entries 2, next errors 0
+--groups=systemd-journal system TEST_ID=v6root    open(-, system) -> 0, matching entries 2, next errors 0
+--groups=systemd-journal system TEST_ID=v6tester  open(-, system) -> 0, matching entries 0, next errors 0
+--groups=systemd-journal local  TEST_ID=v6root    open(-, local) -> 0, matching entries 2, next errors 0
+--groups=systemd-journal local  TEST_ID=v6tester  open(-, local) -> 0, matching entries 2, next errors 0
+--groups=systemd-journal user   TEST_ID=v6root    open(-, user) -> 0, matching entries 0, next errors 0
+--groups=systemd-journal user   TEST_ID=v6tester  open(-, user) -> 0, matching entries 2, next errors 0
+== V7 and V18 Journal fd
+get_fd -> 3
+O_NONBLOCK set, FD_CLOEXEC set
+fd refers to anon_inode:inotify
+get_events -> 1 (POLLIN is 1)
+get_timeout -> 0, timeout UINT64_MAX
+file system type of the folder: 0x794c7630
+== V9 Seek cursor and boot
+cursor of b-3 -> 0
+-- seek_cursor("garbage") -> -EINVAL; next: a-0 a-1 a-2 a-3 a-4 a-5 a-6 a-7 a-8 a-9 (end)
+-- seek_cursor("") -> -EINVAL; next: a-0 a-1 a-2 a-3 a-4 a-5 a-6 a-7 a-8 a-9 (end)
+-- seek_cursor(fields all empty) -> -EINVAL; next: a-0 a-1 a-2 a-3 a-4 a-5 a-6 a-7 a-8 a-9 (end)
+-- seek_cursor(cursor of b-3 (other journal)) -> 0; next: a-4 a-5 a-6 a-7 a-8 a-9 (end)
+-- seek_monotonic_usec(unknown boot, 4 s) -> 0; next: a-0 a-1 a-2 a-3 a-4 a-5 a-6 a-7 a-8 a-9 (end)
+== V10 Appends by journal-remote
+open_directory -> 0
+get_fd -> 3
+before append, next: live-0 (end)
+fd readable within 5 s after append -> 1
+process -> 1
+after append, next: live-1 (end)
+fd readable within 5 s after journal-remote exits -> 0
+process -> 0
+after exit, next: (end)
+== V11 Truncated before opening
+file size 8388608, header_size 240
+truncated to 0 bytes           open -> 0; next: (end)
+truncated to 100 bytes         open -> 0; next: (end)
+truncated to 240 bytes         open -> 0; next: (end)
+truncated to 241 bytes         open -> 0; next: (end)
+truncated to 304 bytes         open -> 0; next: (end)
+truncated to 2097152 bytes     open -> 0; next: (end)
+truncated to 4194304 bytes     open -> 0; next: (end)
+truncated to 6291456 bytes     open -> 0; next: (end)
+truncated to 8388600 bytes     open -> 0; next: (end)
+== V13 Errors after fork
+parent before fork: at e-1
+child call 1: next -> -ECHILD, get_cursor -> -ECHILD, get_data -> -ECHILD
+child call 2: next -> -ECHILD, get_cursor -> -ECHILD, get_data -> -ECHILD
+child call 3: next -> -ECHILD, get_cursor -> -ECHILD, get_data -> -ECHILD
+child: seek_head -> -ECHILD, process -> -ECHILD
+child exit: status 0
+parent after child: next -> 1, at e-2
+== V14 Matches in several batches
+-- a, b, PRIORITY=3 (expect e-3 e-11):
+   next: e-3 e-11 (end)
+-- a, PRIORITY=3, b (interleaved; expect e-3 e-11):
+   next: e-3 e-11 (end)
+-- PRIORITY=3, a, PRIORITY=2 (expect e-2 e-10):
+   next: e-2 e-10 (end)
+== V15 Truncated while mapped (3 runs)
+child: first entry e-0
+parent: truncated the file to 4096 bytes
+child killed by signal 7 (SIGBUS)
+child: first entry e-0
+parent: truncated the file to 4096 bytes
+child killed by signal 7 (SIGBUS)
+child: first entry e-0
+parent: truncated the file to 4096 bytes
+child killed by signal 7 (SIGBUS)
+== V16 Journal fd over time
+(a) get_fd -> 3
+  after a file was added             process -> 2   get_fd -> 3 (same), original fd open
+  after rotation (rename + new file) process -> 2   get_fd -> 3 (same), original fd open
+  after a file was deleted           process -> 2   get_fd -> 3 (same), original fd open
+  entries now: next: two-0 two-1 two-2 three-0 three-1 three-2 (end)
+  after sd_journal_close: original fd closed
+(b) get_fd first; next: one-0 one-1 (end)
+    file added before any wait; fd readable now -> 1
+    process -> 2
+    next: two-0 two-1 (end)
+(c) no get_fd yet; next: one-0 one-1 (end)
+    file added, then get_fd -> 3; fd readable now -> 0
+    process -> 0
+    next: two-0 two-1 (end)
+== V17 Seek meaning
+-- fresh handle, no seek: next: A-0 A-1 A-2 A-3 A-4 B-0 B-1 B-2 B-3 B-4 (end)
+-- seek_realtime(exact A-2) -> 0; next: A-2 A-3 A-4 B-0 B-1 B-2 B-3 B-4 (end)
+-- seek_realtime(between A-2 and A-3) -> 0; next: A-3 A-4 B-0 B-1 B-2 B-3 B-4 (end)
+-- seek_realtime(before the first) -> 0; next: A-0 A-1 A-2 A-3 A-4 B-0 B-1 B-2 B-3 B-4 (end)
+-- seek_realtime(between A-4 and B-0) -> 0; next: B-0 B-1 B-2 B-3 B-4 (end)
+-- seek_realtime(after the last) -> 0; next: (end)
+-- seek_monotonic(boot A, 3.5 s) -> 0; next: A-3 A-4 B-0 B-1 B-2 B-3 B-4 (end)
+-- seek_monotonic(boot A, after its last entry (9 s)) -> 0; next: (end)
+-- seek_monotonic(boot B, 0 s) -> 0; next: B-0 B-1 B-2 B-3 B-4 (end)
+-- seek_monotonic(boot B, 2 s) -> 0; next: B-1 B-2 B-3 B-4 (end)
+== V20 Monotonic seek resolved to an entry
+-- step 4 as proposed (unconditional skip)
+   A, 3.5 s                     expect A-3 A-4 B-0 B-1 B-2 B-3 B-4    got: target=A-3; next: A-3 A-4 B-0 B-1 B-2 B-3 B-4 (end)
+   B, 0 s                       expect B-0 B-1 B-2 B-3 B-4            got: target=B-0; next: B-0 B-1 B-2 B-3 B-4 (end)
+   B, 2 s                       expect B-1 B-2 B-3 B-4                got: target=B-1; next: B-1 B-2 B-3 B-4 (end)
+   A, 9 s (past A's last)       expect B-0 B-1 B-2 B-3 B-4            got: target=after A-4; next: B-0 B-1 B-2 B-3 B-4 (end)
+   unknown boot                 expect boot has no entries            got: boot has no entries
+   B, 9 s (past B's last)       expect (nothing)                      got: target=after B-4; next: (end)
+   A, 3.5 s, filter A-4|B-1     expect A-4 B-1                        got: target=A-3; next: A-4 B-1 (end)
+   A, 9 s, filter B-1           expect B-1                            got: target=after A-4; next: (end)
+   A, 9 s, filter A-4|B-1       expect B-1                            got: target=after A-4; next: B-1 (end)
+-- step 4 as corrected (skip only if it is the target)
+   A, 3.5 s                     expect A-3 A-4 B-0 B-1 B-2 B-3 B-4    got: target=A-3; next: A-3 A-4 B-0 B-1 B-2 B-3 B-4 (end)
+   B, 0 s                       expect B-0 B-1 B-2 B-3 B-4            got: target=B-0; next: B-0 B-1 B-2 B-3 B-4 (end)
+   B, 2 s                       expect B-1 B-2 B-3 B-4                got: target=B-1; next: B-1 B-2 B-3 B-4 (end)
+   A, 9 s (past A's last)       expect B-0 B-1 B-2 B-3 B-4            got: target=after A-4; next: B-0 B-1 B-2 B-3 B-4 (end)
+   unknown boot                 expect boot has no entries            got: boot has no entries
+   B, 9 s (past B's last)       expect (nothing)                      got: target=after B-4; next: (end)
+   A, 3.5 s, filter A-4|B-1     expect A-4 B-1                        got: target=A-3; next: A-4 B-1 (end)
+   A, 9 s, filter B-1           expect B-1                            got: target=after A-4; next: B-1 (end)
+   A, 9 s, filter A-4|B-1       expect B-1                            got: target=after A-4; next: B-1 (end)
+== V19 Large values
+compress=no, file flags:
+get_data_threshold -> 0, default 65536
+data    1024: default -> 0,    1024 bytes      , enumerate    1024; threshold 0 -> 0,    1024 bytes whole
+data   65535: default -> 0,   65535 bytes      , enumerate   65535; threshold 0 -> 0,   65535 bytes whole
+data   65536: default -> 0,   65536 bytes      , enumerate   65536; threshold 0 -> 0,   65536 bytes whole
+data   65537: default -> 0,   65537 bytes      , enumerate   65537; threshold 0 -> 0,   65537 bytes whole
+data  102400: default -> 0,  102400 bytes      , enumerate  102400; threshold 0 -> 0,  102400 bytes whole
+data 1048576: default -> 0, 1048576 bytes      , enumerate 1048576; threshold 0 -> 0, 1048576 bytes whole
+compress=yes, file flags: LZ4
+get_data_threshold -> 0, default 65536
+data    1024: default -> 0,    1024 bytes      , enumerate    1024; threshold 0 -> 0,    1024 bytes whole
+data   65535: default -> 0,   65535 bytes      , enumerate   65535; threshold 0 -> 0,   65535 bytes whole
+data   65536: default -> 0,   65536 bytes      , enumerate   65536; threshold 0 -> 0,   65536 bytes whole
+data   65537: default -> 0,   65537 bytes      , enumerate   65537; threshold 0 -> 0,   65537 bytes whole
+data  102400: default -> 0,  102400 bytes      , enumerate  102400; threshold 0 -> 0,  102400 bytes whole
+data 1048576: default -> 0, 1048576 bytes      , enumerate 1048576; threshold 0 -> 0, 1048576 bytes whole
+-- SYSTEMD_JOURNAL_COMPRESS=XZ
+compress=yes, file flags: LZ4
+get_data_threshold -> 0, default 65536
+data    1024: default -> 0,    1024 bytes      , enumerate    1024; threshold 0 -> 0,    1024 bytes whole
+data   65535: default -> 0,   65535 bytes      , enumerate   65535; threshold 0 -> 0,   65535 bytes whole
+data   65536: default -> 0,   65536 bytes      , enumerate   65536; threshold 0 -> 0,   65536 bytes whole
+data   65537: default -> 0,   65537 bytes      , enumerate   65537; threshold 0 -> 0,   65537 bytes whole
+data  102400: default -> 0,  102400 bytes      , enumerate  102400; threshold 0 -> 0,  102400 bytes whole
+data 1048576: default -> 0, 1048576 bytes      , enumerate 1048576; threshold 0 -> 0, 1048576 bytes whole
+-- SYSTEMD_JOURNAL_COMPRESS=LZ4
+compress=yes, file flags: LZ4
+get_data_threshold -> 0, default 65536
+data    1024: default -> 0,    1024 bytes      , enumerate    1024; threshold 0 -> 0,    1024 bytes whole
+data   65535: default -> 0,   65535 bytes      , enumerate   65535; threshold 0 -> 0,   65535 bytes whole
+data   65536: default -> 0,   65536 bytes      , enumerate   65536; threshold 0 -> 0,   65536 bytes whole
+data   65537: default -> 0,   65537 bytes      , enumerate   65537; threshold 0 -> 0,   65537 bytes whole
+data  102400: default -> 0,  102400 bytes      , enumerate  102400; threshold 0 -> 0,  102400 bytes whole
+data 1048576: default -> 0, 1048576 bytes      , enumerate 1048576; threshold 0 -> 0, 1048576 bytes whole
+-- SYSTEMD_JOURNAL_COMPRESS=ZSTD
+compress=yes, file flags: LZ4
+get_data_threshold -> 0, default 65536
+data    1024: default -> 0,    1024 bytes      , enumerate    1024; threshold 0 -> 0,    1024 bytes whole
+data   65535: default -> 0,   65535 bytes      , enumerate   65535; threshold 0 -> 0,   65535 bytes whole
+data   65536: default -> 0,   65536 bytes      , enumerate   65536; threshold 0 -> 0,   65536 bytes whole
+data   65537: default -> 0,   65537 bytes      , enumerate   65537; threshold 0 -> 0,   65537 bytes whole
+data  102400: default -> 0,  102400 bytes      , enumerate  102400; threshold 0 -> 0,  102400 bytes whole
+data 1048576: default -> 0, 1048576 bytes      , enumerate 1048576; threshold 0 -> 0, 1048576 bytes whole
+== done

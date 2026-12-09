@@ -1,0 +1,11 @@
+error: no rules expected `name`
+ --> tests/ui/field_name_variable.rs:6:25
+  |
+6 |     let _ = field_name!(name);
+  |                         ^^^^ no rules expected this token in macro call
+  |
+note: while trying to match meta-variable `$s:literal`
+ --> src/field_name.rs
+  |
+  |     ($s:literal) => {{
+  |      ^^^^^^^^^^

@@ -12,16 +12,18 @@
 
 static char *cursor_of_entry3(const char *dir) {
     sd_journal *j; char *c = NULL;
-    sd_journal_open_directory(&j, dir, 0);
-    for (int i = 0; i <= 3; i++) sd_journal_next(j);
-    sd_journal_get_cursor(j, &c);
+    int r = sd_journal_open_directory(&j, dir, 0);
+    if (r < 0) { printf("open: %s\n", strerror(-r)); exit(1); }
+    for (int i = 0; i <= 3; i++)
+        if ((r = sd_journal_next(j)) <= 0) { printf("next: %d\n", r); exit(1); }
+    if ((r = sd_journal_get_cursor(j, &c)) < 0) { printf("get_cursor: %s\n", strerror(-r)); exit(1); }
     sd_journal_close(j);
     return c;
 }
 
 static int do_seek(sd_journal *j, const char *kind, const char *cursor) {
     sd_id128_t boot;
-    sd_id128_from_string("0123456789abcdef0123456789abcdef", &boot);
+    if (sd_id128_from_string("0123456789abcdef0123456789abcdef", &boot) < 0) abort();
     if (!strcmp(kind, "head")) return sd_journal_seek_head(j);
     if (!strcmp(kind, "tail")) return sd_journal_seek_tail(j);
     if (!strcmp(kind, "realtime")) return sd_journal_seek_realtime_usec(j, FIRST + 3000000);   /* entry 3 */
@@ -32,7 +34,8 @@ static int do_seek(sd_journal *j, const char *kind, const char *cursor) {
 
 static void run(const char *dir, const char *kind, const char *cursor, int filter_first) {
     sd_journal *j;
-    sd_journal_open_directory(&j, dir, 0);
+    int r0 = sd_journal_open_directory(&j, dir, 0);
+    if (r0 < 0) { printf("open: %s\n", strerror(-r0)); exit(1); }
     int r1, r2;
     if (filter_first) { r1 = sd_journal_add_match(j, MATCH, 0); r2 = do_seek(j, kind, cursor); }
     else              { r1 = do_seek(j, kind, cursor); r2 = sd_journal_add_match(j, MATCH, 0); }
@@ -41,8 +44,9 @@ static void run(const char *dir, const char *kind, const char *cursor, int filte
     int r;
     while ((r = sd_journal_next(j)) > 0) {
         const void *d; size_t l;
-        sd_journal_get_data(j, "MESSAGE", &d, &l);
-        printf(" %.*s", (int)l - 8, (const char *)d + 8);
+        int rd = sd_journal_get_data(j, "MESSAGE", &d, &l);
+        if (rd < 0) printf(" <MESSAGE: %s>", strerror(-rd));
+        else printf(" %.*s", (int)l - 8, (const char *)d + 8);
     }
     if (r < 0) printf(" next error: %s", strerror(-r));
     printf("\n");
@@ -50,6 +54,7 @@ static void run(const char *dir, const char *kind, const char *cursor, int filte
 }
 
 int main(int argc, char **argv) {
+    if (argc != 2) { printf("usage: seek_filter DIR\n"); return 1; }
     char *cursor = cursor_of_entry3(argv[1]);
     const char *kinds[] = { "head", "tail", "realtime", "monotonic", "cursor" };
     for (int k = 0; k < 5; k++) {

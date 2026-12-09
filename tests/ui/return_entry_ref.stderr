@@ -1,0 +1,21 @@
+error: lifetime may not live long enough
+ --> tests/ui/return_entry_ref.rs:6:43
+  |
+6 |     let _stream = journal.entries(|entry| Ok(entry));
+  |                                    ------ ^^^^^^^^^ returning this value requires that `'1` must outlive `'2`
+  |                                    |    |
+  |                                    |    return type of closure is Result<&'2 mut EntryRef<'_>, async_journal::Error>
+  |                                    has type `&'1 mut EntryRef<'_>`
+
+error: lifetime may not live long enough
+ --> tests/ui/return_entry_ref.rs:6:43
+  |
+6 |     let _stream = journal.entries(|entry| Ok(entry));
+  |                                    ------ ^^^^^^^^^ returning this value requires that `'3` must outlive `'4`
+  |                                    |    |
+  |                                    |    return type of closure is Result<&mut EntryRef<'4>, async_journal::Error>
+  |                                    has type `&mut EntryRef<'3>`
+  |
+  = note: requirement occurs because of a mutable reference to `EntryRef<'_>`
+  = note: mutable references are invariant over their type parameter
+  = help: see <https://doc.rust-lang.org/nomicon/subtyping.html> for more information about variance

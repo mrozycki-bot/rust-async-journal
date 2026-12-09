@@ -1,0 +1,5 @@
+error: cannot concatenate a byte string literal
+ --> tests/ui/field_name_byte_string.rs:5:25
+  |
+5 |     let _ = field_name!(b"MESSAGE");
+  |                         ^^^^^^^^^^

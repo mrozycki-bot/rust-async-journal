@@ -1,0 +1,5 @@
+# The toolchain every check runs on. docker/Dockerfile installs exactly this version
+# (and tests/standards.rs checks that the two agree).
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]
