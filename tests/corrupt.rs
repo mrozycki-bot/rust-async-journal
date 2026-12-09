@@ -77,7 +77,7 @@ struct KnownCrash {
     why: &'static str,
 }
 
-// The one approved entry (for-owner-review.md, notes 71 and 72; the owner approved it in chat).
+// The one approved entry (DESIGN.md 6.20; the owner approved it in chat).
 // More entries only with the project owner's explicit permission (CONTRIBUTING.md section 5),
 // in the same change as the approved list in tests/standards.rs.
 const KNOWN_LIBSYSTEMD_CRASHES: &[KnownCrash] = &[KnownCrash {
@@ -827,7 +827,7 @@ fn header_fields_set_to_zero_and_to_the_maximum_do_not_panic() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// The one crash the fuzz run found (for-owner-review.md, note 71): with `data_hash_table_size`
+/// The one crash the fuzz run found (DESIGN.md 6.20): with `data_hash_table_size`
 /// at `u64::MAX`, libsystemd 245 reads a wild address as soon as a match is looked up
 /// (`SIGSEGV`; the child's `unit-b` pass). 255 and later return no entries. This case is the
 /// reproducer. It is the one entry of `KNOWN_LIBSYSTEMD_CRASHES` (approved by the owner,

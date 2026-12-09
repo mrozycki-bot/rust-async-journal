@@ -74,7 +74,7 @@ async fn follow_reads_every_entry_in_order_through_twenty_rotations() {
     // each one), so the stream crossed that many files. Not exactly 20: journald also
     // rotates by itself when the clock jumps backwards ("Time jumped backwards, rotating." in
     // its log), which the virtual machine under Docker does now and then (found with a
-    // debug-level journald log; for-owner-review.md, note 62). Such a rotation is one more
+    // debug-level journald log). Such a rotation is one more
     // file for the stream to cross, and changes nothing else.
     let created: Vec<_> = archived_files("rot1")
         .into_iter()

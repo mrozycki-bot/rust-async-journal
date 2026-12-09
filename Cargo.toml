@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.74"
 description = "Async Rust library for reading the systemd journal through libsystemd"
-# PLACEHOLDER: the license is not decided yet (for-owner-review.md, Phase 5). No license file exists.
+# PLACEHOLDER: the license is not decided yet; the project owner chooses it. No license file exists.
 license = "MIT OR Apache-2.0"
 keywords = ["systemd", "journal", "journald", "async", "tokio"]
 categories = ["asynchronous", "os::linux-apis"]

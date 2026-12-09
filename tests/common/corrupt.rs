@@ -21,7 +21,7 @@ pub enum HeaderField {
     NObjects,
     /// `data_hash_table_size`. Not in [`HeaderField::ALL`]: libsystemd 245 crashes when it
     /// is `u64::MAX` and a match is set, so `tests/corrupt.rs` tests it on its own, and the
-    /// random changes keep out of it (for-owner-review.md, notes 71 and 72).
+    /// random changes keep out of it (DESIGN.md 6.20).
     DataHashTableSize,
 }
 

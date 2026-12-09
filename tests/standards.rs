@@ -1243,8 +1243,8 @@ fn rule_10_no_shell_scripts(paths: &[String]) -> Vec<String> {
 /// The approved entries of the list of known libsystemd crashes in `tests/corrupt.rs`
 /// (`KNOWN_LIBSYSTEMD_CRASHES`), without whitespace. Adding an entry means changing both
 /// the list and this constant, in a pull request the project owner approves. The one entry:
-/// the SIGSEGV of systemd 245 with `data_hash_table_size` at `u64::MAX` (for-owner-review.md,
-/// note 72), approved by the owner in chat.
+/// the SIGSEGV of systemd 245 with `data_hash_table_size` at `u64::MAX` (DESIGN.md
+/// 6.20), approved by the owner in chat.
 const APPROVED_KNOWN_CRASHES: &str = r#"KnownCrash{case:"headerdata_hash_table_size=u64::MAX",systemd:245,signal:11,why:"systemd245readsawildaddressinsd_journal_nextwhenamatchissetandtheheaderfielddata_hash_table_sizehasitstopbitset;255andlaterdonotcrash(DESIGN.md6.20)",}"#;
 
 /// The approved Valgrind suppressions (the non-comment lines of every `*.supp` file,
